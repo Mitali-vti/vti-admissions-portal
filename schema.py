@@ -1,0 +1,91 @@
+from typing import Optional
+from pydantic import BaseModel, Field
+
+
+class DocumentData(BaseModel):
+    document_type: str = Field(
+        description="Type of document, e.g., International Student Application Form, Passport, Offer Letter, Deposit Receipt"
+    )
+    application_status: Optional[str] = Field(
+        default="New Application / Docs Received",
+        description="Leave as 'New Application / Docs Received' for new applications, or None when processing supplemental documents for an existing student.",
+    )
+    full_name: str = Field(
+        description="Applicant's full name (given name and family name)"
+    )
+    date_of_birth: Optional[str] = Field(
+        default=None, description="Date of birth formatted as YYYY-MM-DD"
+    )
+    nationality: Optional[str] = Field(
+        default=None,
+        description="Applicant's nationality or country of citizenship",
+    )
+    passport_number: Optional[str] = Field(
+        default=None, description="Passport number if listed"
+    )
+    usi: Optional[str] = Field(
+        default=None,
+        description="Unique Student Identifier (USI) number (10-character alphanumeric code)",
+    )
+
+    # Applicant Personal Contact Details
+    email: Optional[str] = Field(
+        default=None, description="Applicant's email address"
+    )
+    phone_number: Optional[str] = Field(
+        default=None,
+        description="Applicant's primary phone or mobile number (preserve leading zeros)",
+    )
+
+    # Contact Details in Australia
+    australian_street_address: Optional[str] = Field(
+        default=None, description="Street address in Australia"
+    )
+    australian_suburb_city: Optional[str] = Field(
+        default=None, description="Suburb or city in Australia"
+    )
+    australian_state: Optional[str] = Field(
+        default=None,
+        description="Australian state or territory (e.g., VIC, NSW, QLD)",
+    )
+    australian_postcode: Optional[str] = Field(
+        default=None, description="4-digit Australian postcode"
+    )
+    australian_phone: Optional[str] = Field(
+        default=None,
+        description="Australian mobile or landline phone number if listed separately",
+    )
+
+    # Emergency Contact Details
+    emergency_contact_name: Optional[str] = Field(
+        default=None, description="Full name of the emergency contact person"
+    )
+    emergency_contact_relationship: Optional[str] = Field(
+        default=None,
+        description="Relationship of emergency contact to the applicant (e.g., Father, Mother, Spouse, Friend)",
+    )
+    emergency_contact_phone: Optional[str] = Field(
+        default=None,
+        description="Phone or mobile number of the emergency contact",
+    )
+    emergency_contact_email: Optional[str] = Field(
+        default=None,
+        description="Email address of the emergency contact if listed",
+    )
+
+    # Course Details
+    course_or_program: Optional[str] = Field(
+        default=None,
+        description="Course, degree, or program applied for including course code",
+    )
+    intake_date: Optional[str] = Field(
+        default=None, description="Requested start date or intake term"
+    )
+    application_date: Optional[str] = Field(
+        default=None,
+        description="Date the form was signed or submitted (YYYY-MM-DD)",
+    )
+    confidence_notes: str = Field(
+        default="Clear",
+        description="Note any blurry, handwritten, or blank fields here, otherwise write 'Clear'",
+    )
