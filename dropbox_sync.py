@@ -25,11 +25,21 @@ def get_dbx() -> dropbox.Dropbox:
         app_key=get_secret("DROPBOX_APP_KEY"),
         app_secret=get_secret("DROPBOX_APP_SECRET"),
     )
-    account = dbx.users_get_current_account()
-    if account.root_info and account.root_info.root_namespace_id:
-        dbx = dbx.with_path_root(
-            PathRoot.root(account.root_info.root_namespace_id)
-        )
+    try:
+        # Check if /VTI 2026/VTI-New-Student is directly accessible
+        dbx.files_get_metadata(BASE_FOLDER)
+    except dropbox.exceptions.ApiError:
+        try:
+            # Locate VTI 2026 shared team folder namespace if not in personal root
+            res = dbx.files_list_folder("")
+            for entry in res.entries:
+                if getattr(entry, "shared_folder_id", None) and entry.name == "VTI 2026":
+                    dbx = dbx.with_path_root(
+                        PathRoot.namespace_id(entry.shared_folder_id)
+                    )
+                    break
+        except Exception:
+            pass
     return dbx
 
 
