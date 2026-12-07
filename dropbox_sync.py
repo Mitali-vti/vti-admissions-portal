@@ -1,9 +1,12 @@
 import os
 import dropbox
+from dropbox.common import PathRoot
 from dotenv import load_dotenv
 import streamlit as st
 
 load_dotenv()
+
+BASE_FOLDER = "/VTI 2026/VTI-New-Student"
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -17,28 +20,41 @@ def get_secret(key: str, default: str = "") -> str:
 
 
 def get_dbx() -> dropbox.Dropbox:
-    return dropbox.Dropbox(
+    dbx = dropbox.Dropbox(
         oauth2_refresh_token=get_secret("DROPBOX_REFRESH_TOKEN"),
         app_key=get_secret("DROPBOX_APP_KEY"),
         app_secret=get_secret("DROPBOX_APP_SECRET"),
     )
+    account = dbx.users_get_current_account()
+    if account.root_info and account.root_info.root_namespace_id:
+        dbx = dbx.with_path_root(
+            PathRoot.root(account.root_info.root_namespace_id)
+        )
+    return dbx
+
+
+def _resolve_path(dropbox_path: str) -> str:
+    """Route all relative paths inside /VTI 2026/VTI-New-Student."""
+    if not dropbox_path.startswith("/"):
+        dropbox_path = f"/{dropbox_path}"
+    if dropbox_path.startswith(BASE_FOLDER):
+        return dropbox_path
+    return f"{BASE_FOLDER}{dropbox_path}"
 
 
 def upload_bytes_to_dropbox(data: bytes, dropbox_path: str):
-    """Upload bytes to /Apps/VTI-New-Student/<dropbox_path>."""
-    if not dropbox_path.startswith("/"):
-        dropbox_path = f"/{dropbox_path}"
+    """Upload bytes to /VTI 2026/VTI-New-Student/<dropbox_path>."""
+    full_path = _resolve_path(dropbox_path)
     dbx = get_dbx()
-    dbx.files_upload(data, dropbox_path, mode=dropbox.files.WriteMode.overwrite)
+    dbx.files_upload(data, full_path, mode=dropbox.files.WriteMode.overwrite)
 
 
 def download_bytes_from_dropbox(dropbox_path: str) -> bytes | None:
     """Download file bytes from Dropbox, or return None if not created yet."""
-    if not dropbox_path.startswith("/"):
-        dropbox_path = f"/{dropbox_path}"
+    full_path = _resolve_path(dropbox_path)
     dbx = get_dbx()
     try:
-        _, res = dbx.files_download(dropbox_path)
+        _, res = dbx.files_download(full_path)
         return res.content
     except dropbox.exceptions.ApiError:
         return None
@@ -47,7 +63,7 @@ def download_bytes_from_dropbox(dropbox_path: str) -> bytes | None:
 def list_student_files(student_folder_name: str) -> list[str]:
     """List all archived files for a student in Dropbox."""
     dbx = get_dbx()
-    folder_path = f"/processed_docs/{student_folder_name}"
+    folder_path = _resolve_path(f"/processed_docs/{student_folder_name}")
     try:
         res = dbx.files_list_folder(folder_path)
         return sorted(
