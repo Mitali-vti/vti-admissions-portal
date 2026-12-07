@@ -276,7 +276,7 @@ def get_all_students() -> list[dict]:
     headers = [str(cell.value or "").strip() for cell in ws[1]]
     records = []
     for r in range(2, ws.max_row + 1):
-        row_obj = {}
+        row_obj = {"_row_idx": r}
         has_data = False
         for c_idx, h in enumerate(headers, start=1):
             if h:
