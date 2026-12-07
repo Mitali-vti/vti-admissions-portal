@@ -6,6 +6,7 @@ import streamlit as st
 
 load_dotenv()
 
+TEAM_ROOT_ID = "2575878067"
 BASE_FOLDER = "/VTI 2026/VTI-New-Student"
 
 
@@ -25,22 +26,7 @@ def get_dbx() -> dropbox.Dropbox:
         app_key=get_secret("DROPBOX_APP_KEY"),
         app_secret=get_secret("DROPBOX_APP_SECRET"),
     )
-    try:
-        # Check if /VTI 2026/VTI-New-Student is directly accessible
-        dbx.files_get_metadata(BASE_FOLDER)
-    except dropbox.exceptions.ApiError:
-        try:
-            # Locate VTI 2026 shared team folder namespace if not in personal root
-            res = dbx.files_list_folder("")
-            for entry in res.entries:
-                if getattr(entry, "shared_folder_id", None) and entry.name == "VTI 2026":
-                    dbx = dbx.with_path_root(
-                        PathRoot.namespace_id(entry.shared_folder_id)
-                    )
-                    break
-        except Exception:
-            pass
-    return dbx
+    return dbx.with_path_root(PathRoot.root(TEAM_ROOT_ID))
 
 
 def _resolve_path(dropbox_path: str) -> str:
