@@ -148,27 +148,46 @@ def normalize_id(val) -> str:
     return re.sub(r"[^a-zA-Z0-9]", "", str(val or "")).upper()
 def _load_or_create_workbook(dbx: dropbox.Dropbox) -> openpyxl.Workbook:
     ensure_folder(dbx, BASE_DIR)
+    old_rows = []
+    needs_rebuild = False
+
     try:
         _, res = dbx.files_download(EXCEL_PATH)
         wb = openpyxl.load_workbook(io.BytesIO(res.content))
+        ws = wb.active
+        existing_headers = (
+            [str(cell.value or "").strip() for cell in ws[1]] if ws.max_row >= 1 else []
+        )
+        if existing_headers != HEADERS:
+            needs_rebuild = True
+            for r in range(2, ws.max_row + 1):
+                row_dict = {}
+                for c_idx, h in enumerate(existing_headers, start=1):
+                    if h:
+                        row_dict[h] = ws.cell(row=r, column=c_idx).value
+                doc_type = str(row_dict.get("Document Type") or "").strip().lower()
+                if any(row_dict.values()) and "implementation guide" not in doc_type:
+                    old_rows.append(row_dict)
     except dropbox.exceptions.ApiError:
-        wb = openpyxl.Workbook()
+        needs_rebuild = True
 
-    ws = wb.active
-    ws.title = "Admissions"
-    existing_headers = [cell.value for cell in ws[1]] if ws.max_row >= 1 else []
-    if existing_headers != HEADERS:
-        if ws.max_row == 1 and all(v is None for v in existing_headers):
+    if needs_rebuild:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Admissions"
+        for c_idx, h in enumerate(HEADERS, start=1):
+            cell = ws.cell(row=1, column=c_idx, value=h)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill(
+                start_color="1F4E78", end_color="1F4E78", fill_type="solid"
+            )
+        for r_idx, row_dict in enumerate(old_rows, start=2):
             for c_idx, h in enumerate(HEADERS, start=1):
-                cell = ws.cell(row=1, column=c_idx, value=h)
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill(
-                    start_color="1F4E78", end_color="1F4E78", fill_type="solid"
-                )
-        else:
-            for c_idx, h in enumerate(HEADERS, start=1):
-                if not ws.cell(row=1, column=c_idx).value:
-                    ws.cell(row=1, column=c_idx, value=h)
+                val = row_dict.get(h)
+                if val is not None and str(val).strip() != "":
+                    ws.cell(row=r_idx, column=c_idx, value=val)
+        _save_workbook(dbx, wb)
+
     return wb
 
 
