@@ -5,3 +5,5 @@ pandas
 pydantic
 dropbox
 python-dotenv
+pypdf
+pillow
