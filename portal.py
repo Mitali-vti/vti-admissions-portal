@@ -1,7 +1,6 @@
 from datetime import datetime
 import os
 from pathlib import Path
-import tempfile
 from google import genai
 from google.genai import types
 import streamlit as st
@@ -57,7 +56,7 @@ CAMPUS_OPTIONS = [
     "Online / Blended",
 ]
 
-MODELS = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.8-flash"]
 
 
 def get_gemini_client():
@@ -67,12 +66,15 @@ def get_gemini_client():
 
 def extract_from_uploaded_file(uploaded_file, doc_label: str) -> DocumentData:
     client = get_gemini_client()
-    suffix = Path(uploaded_file.name).suffix.lower() or ".pdf"
+    suffix = Path(uploaded_file.name).suffix.lower()
+    mime_map = {
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+    }
+    mime_type = mime_map.get(suffix, "application/pdf")
     file_bytes = uploaded_file.getvalue()
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(file_bytes)
-        tmp_path = tmp.name
 
     prompt = (
         f"Extract all student admission and personal details from this {doc_label}. "
@@ -81,34 +83,25 @@ def extract_from_uploaded_file(uploaded_file, doc_label: str) -> DocumentData:
         "Preserve leading zeros in phone numbers and postcodes."
     )
 
-    try:
-        for model_name in MODELS:
-            uploaded_ref = None
-            try:
-                uploaded_ref = client.files.upload(file=tmp_path)
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[uploaded_ref, prompt],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=DocumentData,
-                        temperature=0.1,
-                    ),
-                )
-                parsed = DocumentData.model_validate_json(response.text)
-                parsed.document_type = doc_label
-                return parsed
-            except Exception:
-                continue
-            finally:
-                if uploaded_ref:
-                    try:
-                        client.files.delete(name=uploaded_ref.name)
-                    except Exception:
-                        pass
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    for model_name in MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=DocumentData,
+                    temperature=0.1,
+                ),
+            )
+            parsed = DocumentData.model_validate_json(response.text)
+            parsed.document_type = doc_label
+            return parsed
+        except Exception:
+            continue
 
     return DocumentData(
         document_type=doc_label,
@@ -122,9 +115,9 @@ def process_and_archive(
     doc_label: str,
     override_fields: dict,
     force_status: str | None = None,
-):
+) -> tuple[str, str]:
     record = extract_from_uploaded_file(uploaded_file, doc_label)
-    _, resolved_name = upsert_student_record(
+    resolved_sid, resolved_name = upsert_student_record(
         record,
         override_fields=override_fields,
         force_status=force_status,
@@ -139,7 +132,7 @@ def process_and_archive(
     clean_prefix = sanitize_name(doc_label)
     dropbox_dest = f"{PROCESSED_DIR}/{folder_name}/{clean_prefix}_{timestamp}{ext}"
     upload_bytes(uploaded_file.getvalue(), dropbox_dest)
-    return folder_name
+    return resolved_sid, folder_name
 st.title("🎓 Vocational Training Institute (VTI)")
 st.caption("RTO 41111 | CRICOS 03487C — International Student Admissions Portal")
 
@@ -216,12 +209,13 @@ if student_type == "New Student Application":
                 if oshc_doc:
                     uploads.append((oshc_doc, "OSHC"))
 
+                assigned_sid = ""
                 with st.spinner("Uploading and extracting documents with VTI AI..."):
                     for f_obj, label in uploads:
-                        process_and_archive(f_obj, label, overrides)
+                        assigned_sid, _ = process_and_archive(f_obj, label, overrides)
 
                 st.success(
-                    f"✅ Thank you, **{full_name.strip()}**! Submitted {len(uploads)} document(s) to VTI Admissions."
+                    f"✅ Thank you, **{full_name.strip()}**! Assigned Student ID: **{assigned_sid}**. Submitted {len(uploads)} document(s) to VTI Admissions."
                 )
 
 else:
@@ -229,67 +223,67 @@ else:
     lookup_query = st.text_input("Enter your Email Address, Passport Number, USI, or VTI Student ID:")
 
     if lookup_query.strip():
-        q_clean = normalize_id(lookup_query)
+        q_norm = normalize_id(lookup_query)
         q_email = normalize_email(lookup_query)
-        students = get_all_students()
+        all_students = get_all_students()
         matched = None
-        for s in students:
+        for row in all_students:
             if (
-                (q_clean and q_clean == normalize_id(s.get("Usi")))
-                or (q_clean and q_clean == normalize_id(s.get("Passport Number")))
-                or (q_clean and q_clean == normalize_id(s.get("Student Id")))
-                or (q_email and q_email == normalize_email(s.get("Email")))
+                (q_norm and q_norm in {
+                    normalize_id(row.get("Student Id")),
+                    normalize_id(row.get("Passport Number")),
+                    normalize_id(row.get("Usi")),
+                })
+                or (q_email and q_email == normalize_email(row.get("Email")))
             ):
-                matched = s
+                matched = row
                 break
 
         if not matched:
-            st.warning("No matching student record found. Please check your details or submit a New Student Application.")
+            st.warning("No matching student record found. Please check your Student ID, Passport Number, or Email.")
         else:
             st.info(
-                f"**Record Found:** {matched.get('Full Name')} | "
-                f"**Course:** {matched.get('Course Or Program') or 'N/A'} | "
-                f"**Current Status:** {matched.get('Application Status')}"
+                f"Found Record: **{matched.get('Full Name', '')}** (`{matched.get('Student Id', '')}`) — Current Status: **{matched.get('Application Status', '')}**"
             )
-            with st.form("existing_student_upload_form", clear_on_submit=True):
+            with st.form("existing_student_form", clear_on_submit=True):
                 doc_category = st.selectbox(
-                    "Document Type You Are Uploading:",
+                    "Document Type Being Uploaded:",
                     [
-                        "Signed Offer & Fee Agreement + $1,500 Deposit Receipt",
-                        "$1,500 Tuition Deposit Receipt",
-                        "Signed Offer & Fee Agreement",
-                        "Missing / Requested Supporting Document",
+                        "Missing Application Document",
+                        "Signed Offer Letter & $1,500 Deposit Receipt",
+                        "OSHC Health Cover Certificate",
+                        "English Proficiency Test",
+                        "Other Supporting Document",
                     ],
                 )
                 extra_files = st.file_uploader(
-                    "Select File(s) to Upload (PDF, JPG, PNG) *",
+                    "Upload File(s) (PDF, JPG, PNG) *",
                     type=["pdf", "png", "jpg", "jpeg"],
                     accept_multiple_files=True,
                 )
-                upload_btn = st.form_submit_button("Upload to My VTI Record", type="primary")
+                upload_btn = st.form_submit_button("Upload Documents", type="primary")
 
                 if upload_btn:
                     if not extra_files:
-                        st.error("Please select at least one file to upload.")
+                        st.error("Please attach at least one file.")
                     else:
-                        overrides = {
-                            "full_name": matched.get("Full Name"),
-                            "email": matched.get("Email"),
-                            "passport_number": matched.get("Passport Number"),
-                            "usi": matched.get("Usi"),
-                            "student_id": matched.get("Student Id"),
-                        }
                         new_status = (
-                            "Signed Offer & $1,500 Receipt Uploaded"
-                            if "Deposit" in doc_category or "Offer" in doc_category
+                            "Signed Offer & $1,500 Deposit Received"
+                            if "Deposit" in doc_category
                             else None
                         )
-                        with st.spinner("Uploading files to your student record..."):
+                        overrides = {
+                            "student_id": matched.get("Student Id", ""),
+                            "full_name": matched.get("Full Name", ""),
+                            "passport_number": matched.get("Passport Number", ""),
+                            "email": matched.get("Email", ""),
+                        }
+                        with st.spinner("Uploading and updating your VTI record..."):
                             for idx, f_obj in enumerate(extra_files, start=1):
                                 process_and_archive(
                                     f_obj,
-                                    f"{doc_category}_{idx}",
+                                    f"{sanitize_name(doc_category)}_{idx}",
                                     overrides,
                                     force_status=new_status,
                                 )
-                        st.success("✅ Documents uploaded and linked to your VTI Admissions profile!")
+                        st.success("✅ Documents uploaded and merged into your VTI record!")
