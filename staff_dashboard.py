@@ -121,10 +121,31 @@ def load_master_df() -> pd.DataFrame:
         df = pd.read_excel(io.BytesIO(res.content), dtype=str).fillna("")
     except dropbox.exceptions.ApiError:
         df = pd.DataFrame(columns=COLUMNS)
+
+    normalized_cols = {}
+    for c in df.columns:
+        snake = re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_")
+        normalized_cols[c] = snake
+
+    clean_df = pd.DataFrame(index=df.index)
     for col in COLUMNS:
-        if col not in df.columns:
-            df[col] = ""
-    return df[COLUMNS]
+        matching_orig = [orig for orig, snake in normalized_cols.items() if snake == col]
+        if matching_orig:
+            series = df[matching_orig[0]].astype(str).str.strip()
+            for extra_col in matching_orig[1:]:
+                extra_series = df[extra_col].astype(str).str.strip()
+                series = series.where(series != "", extra_series)
+            clean_df[col] = series
+        else:
+            clean_df[col] = ""
+
+    non_empty_mask = clean_df[["student_id", "full_name", "email", "passport_number", "usi"]].apply(
+        lambda r: any(str(v).strip() != "" for v in r), axis=1
+    )
+    if non_empty_mask.any():
+        clean_df = clean_df[non_empty_mask].reset_index(drop=True)
+
+    return clean_df[COLUMNS]
 
 def save_master_df(df: pd.DataFrame):
     dbx = get_dbx()
