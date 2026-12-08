@@ -85,7 +85,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> tuple[DocumentData 
     mime_type = mime_map.get(ext, "application/pdf")
 
     last_err = ""
-    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+    for model_name in ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.8-flash"]:
         try:
             res = client.models.generate_content(
                 model=model_name,
@@ -105,7 +105,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> tuple[DocumentData 
             if "429" in last_err or "quota" in last_err.lower() or "rate" in last_err.lower():
                 time.sleep(12)
             else:
-                time.sleep(2)
+                time.sleep(1)
             continue
 
     return None, last_err
@@ -240,7 +240,7 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
                     extracted_ok += 1
                 elif err_msg:
                     last_error = f"{f_meta.name}: {err_msg}"
-                time.sleep(4.2)
+                time.sleep(3.5)
             except Exception as e:
                 last_error = f"{f_meta.name}: {e}"
                 continue
