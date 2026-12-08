@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import re
 import smtplib
-import tempfile
 import time
 import dropbox
 from google import genai
@@ -73,50 +72,46 @@ def send_workflow_email(to_email: str, subject: str, body: str) -> tuple[bool, s
         return False, f"Email error: {e}"
 
 
-def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData | None:
+def extract_legacy_file(file_bytes: bytes, filename: str) -> tuple[DocumentData | None, str]:
     api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
     client = genai.Client(api_key=api_key) if api_key else genai.Client()
-    suffix = Path(filename).suffix.lower() or ".pdf"
+    ext = Path(filename).suffix.lower()
+    mime_map = {
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+    }
+    mime_type = mime_map.get(ext, "application/pdf")
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(file_bytes)
-        tmp_path = tmp.name
+    last_err = ""
+    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+                    "Extract all student details from this VTI student document. Preserve leading zeros in phone numbers and postcodes.",
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=DocumentData,
+                    temperature=0.1,
+                ),
+            )
+            return DocumentData.model_validate_json(res.text), ""
+        except Exception as e:
+            last_err = str(e)
+            if "429" in last_err or "quota" in last_err.lower() or "rate" in last_err.lower():
+                time.sleep(12)
+            else:
+                time.sleep(2)
+            continue
 
-    try:
-        for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash"]:
-            uploaded_ref = None
-            try:
-                uploaded_ref = client.files.upload(file=tmp_path)
-                res = client.models.generate_content(
-                    model=model_name,
-                    contents=[
-                        uploaded_ref,
-                        "Extract all student details from this VTI student document. Preserve leading zeros in phone numbers and postcodes.",
-                    ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=DocumentData,
-                        temperature=0.1,
-                    ),
-                )
-                return DocumentData.model_validate_json(res.text)
-            except Exception:
-                time.sleep(3)
-                continue
-            finally:
-                if uploaded_ref:
-                    try:
-                        client.files.delete(name=uploaded_ref.name)
-                    except Exception:
-                        pass
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-    return None
+    return None, last_err
 
 
-def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: int = 15):
+def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: int = 10):
     dbx = get_dbx()
     ensure_folder(dbx, PROCESSED_DIR)
 
@@ -124,7 +119,9 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
     completed_sids = {
         str(r.get("Student Id", "")).strip().upper()
         for r in existing_records
-        if is_valid_value(r.get("Passport Number")) and is_valid_value(r.get("Email"))
+        if is_valid_value(r.get("Passport Number"))
+        or is_valid_value(r.get("Email"))
+        or is_valid_value(r.get("Date Of Birth"))
     }
 
     try:
@@ -153,13 +150,14 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
         pending_folders.append((folder_label, folder_path, status_tag))
 
     if not pending_folders:
-        st.success("✅ All student folders already have full details extracted!")
+        st.success("✅ All student folders already have details extracted!")
         return
 
     batch = pending_folders[:batch_size]
     progress = st.progress(0)
     status_box = st.empty()
-    priority_words = ("app", "form", "passport", "coe", "offer", "enrol", "student", "id")
+    log_box = st.container()
+    priority_words = ("app", "form", "passport", "coe", "offer", "enrol", "student", "id", "bio", "usi")
 
     for idx, (folder_label, folder_path, status_tag) in enumerate(batch, start=1):
         status_box.info(
@@ -187,6 +185,7 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
             f for f in all_files
             if isinstance(f, dropbox.files.FileMetadata)
             and Path(f.name).suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg"}
+            and f.size < 18 * 1024 * 1024
         ]
         doc_files.sort(
             key=lambda f: (
@@ -212,14 +211,21 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
             force_status=status_tag,
         )
 
-        for f_meta in doc_files[:3]:
+        if not doc_files:
+            log_box.warning(
+                f"⚠️ **{folder_label}**: No PDF/JPG/PNG files under 18MB found (total entries in folder: {len(all_files)})."
+            )
+
+        extracted_ok = 0
+        last_error = ""
+        for f_meta in doc_files[:6]:
             dest_file_path = f"{dest_folder}/{f_meta.name}"
             try:
                 _, dl_res = dbx.files_download(f_meta.path_display)
                 file_bytes = dl_res.content
                 dbx.files_upload(file_bytes, dest_file_path, mode=dropbox.files.WriteMode.overwrite)
 
-                doc_data = extract_legacy_file(file_bytes, f_meta.name)
+                doc_data, err_msg = extract_legacy_file(file_bytes, f_meta.name)
                 if doc_data:
                     upsert_student_record(
                         doc_data,
@@ -231,16 +237,23 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
                         },
                         force_status=status_tag,
                     )
-                time.sleep(2.5)
-            except Exception:
+                    extracted_ok += 1
+                elif err_msg:
+                    last_error = f"{f_meta.name}: {err_msg}"
+                time.sleep(4.2)
+            except Exception as e:
+                last_error = f"{f_meta.name}: {e}"
                 continue
+
+        if doc_files and extracted_ok == 0 and last_error:
+            log_box.error(f"❌ **{folder_label}** failed to extract — `{last_error[:180]}`")
 
         progress.progress(idx / len(batch))
 
     status_box.empty()
     remaining_after = max(0, len(pending_folders) - len(batch))
     st.success(
-        f"✅ Extracted {len(batch)} students (0 emails sent). **{remaining_after}** blank students remaining—click the button again to process the next batch!"
+        f"✅ Finished batch of {len(batch)} students (0 emails sent). **{remaining_after}** remaining."
     )
 col_title, col_refresh = st.columns([4, 1])
 with col_title:
@@ -252,7 +265,7 @@ with col_refresh:
 
 with st.expander("📥 Silent Bulk Importer (Legacy Student Folders -> Excel)", expanded=True):
     st.caption(
-        "Automatically skips already-completed rows and extracts up to 15 blank students per click (0 emails sent)."
+        "Automatically skips already-completed rows and extracts up to 10 blank students per click (0 emails sent)."
     )
     imp_col1, imp_col2, imp_col3 = st.columns([2, 1, 1])
     with imp_col1:
@@ -263,11 +276,10 @@ with st.expander("📥 Silent Bulk Importer (Legacy Student Folders -> Excel)", 
             ["Melbourne", "East Coast", "Sydney", "Adelaide", "Brisbane"],
         )
     with imp_col3:
-        batch_size_input = st.number_input("Students per Click", min_value=5, max_value=30, value=15, step=5)
+        batch_size_input = st.number_input("Students per Click", min_value=5, max_value=25, value=10, step=5)
 
     if st.button("🚀 Fill Next Batch of Blank Students Now", type="primary"):
         run_silent_bulk_import(legacy_path_input.strip(), default_campus_input, int(batch_size_input))
-        st.rerun()
 
 students = get_all_students()
 df = pd.DataFrame(students) if students else pd.DataFrame()
