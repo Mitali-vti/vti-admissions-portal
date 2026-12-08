@@ -1,131 +1,261 @@
-from email.message import EmailMessage
 import io
 import os
-from pathlib import Path
 import re
-import smtplib
 import time
+from datetime import datetime
+from pathlib import Path
+
 import dropbox
-from google import genai
-from google.genai import types
 import pandas as pd
 import streamlit as st
-from dropbox_utils import (
-    LEGACY_STUDENT_DIR,
-    PROCESSED_DIR,
-    download_bytes,
-    ensure_folder,
-    get_all_students,
-    get_dbx,
-    is_valid_value,
-    list_student_files,
-    sanitize_name,
-    update_student_status,
-    upsert_student_record,
-)
+from dropbox.common import PathRoot
+from google import genai
+from google.genai import types
+
 from schema import DocumentData
 
 st.set_page_config(
-    page_title="VTI Staff Admissions & Enrolment Dashboard",
-    page_icon="📋",
+    page_title="VTI Staff Admissions Dashboard",
+    page_icon="🎓",
     layout="wide",
 )
 
-STAFF_PW = st.secrets.get("STAFF_PASSWORD", "VTI2026")
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-
-if not st.session_state.authenticated:
-    st.title("🔒 VTI Staff Admissions Dashboard")
-    pw_input = st.text_input("Enter Staff Password:", type="password")
-    if st.button("Login", type="primary"):
-        if pw_input == STAFF_PW:
-            st.session_state.authenticated = True
+def check_password() -> bool:
+    if st.session_state.get("staff_authenticated"):
+        return True
+    st.title("🎓 Vocational Training Institute — Staff Admissions Login")
+    pwd = st.text_input("Enter Staff Password", type="password")
+    if st.button("Login"):
+        expected = st.secrets.get("STAFF_PASSWORD", "VTI2026")
+        if pwd == expected:
+            st.session_state["staff_authenticated"] = True
             st.rerun()
         else:
             st.error("Incorrect password.")
+    return False
+
+if not check_password():
     st.stop()
 
+BASE_DIR = "/VTI 2026/VTI-New-Student"
+EXCEL_PATH = f"{BASE_DIR}/extracted_data.xlsx"
+PROCESSED_DIR = f"{BASE_DIR}/processed_docs"
 
-def send_workflow_email(to_email: str, subject: str, body: str) -> tuple[bool, str]:
-    smtp_host = st.secrets.get("SMTP_HOST", "")
-    smtp_port = int(st.secrets.get("SMTP_PORT", 587))
-    smtp_user = st.secrets.get("SMTP_USER", "")
-    smtp_pass = st.secrets.get("SMTP_PASSWORD", "")
+CAMPUS_OPTIONS = [
+    "Melbourne CBD Campus",
+    "Dandenong Campus",
+    "Craigieburn Campus",
+    "Online / Blended",
+]
 
-    if not smtp_host or not smtp_user or not smtp_pass:
-        return False, "SMTP credentials not configured in Secrets (status updated in Excel)."
+STATUS_OPTIONS = [
+    "Pending Review",
+    "Documents Incomplete",
+    "Offer Letter Sent",
+    "Enrolled (CoE Issued)",
+    "Discontinued",
+    "Rejected",
+]
 
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = smtp_user
-    msg["To"] = to_email
-    msg.set_content(body)
+COLUMNS = [
+    "student_id", "application_status", "full_name", "date_of_birth",
+    "nationality", "passport_number", "usi", "email", "phone_number",
+    "australian_street_address", "australian_suburb_city", "australian_state",
+    "australian_postcode", "australian_phone", "emergency_contact_name",
+    "emergency_contact_relationship", "emergency_contact_phone", "course_applied",
+    "intake_date", "campus_location", "previous_qualification",
+    "english_test_type", "english_test_score", "visa_subclass",
+    "visa_expiry_date", "last_updated",
+]
 
+@st.cache_resource
+def get_dbx() -> dropbox.Dropbox:
+    raw_dbx = dropbox.Dropbox(
+        oauth2_refresh_token=st.secrets["DROPBOX_REFRESH_TOKEN"],
+        app_key=st.secrets["DROPBOX_APP_KEY"],
+        app_secret=st.secrets["DROPBOX_APP_SECRET"],
+    )
+    account = raw_dbx.users_get_current_account()
+    root_ns = account.root_info.root_namespace_id
+    return raw_dbx.with_path_root(PathRoot.root(root_ns))
+
+@st.cache_resource
+def get_gemini_client() -> genai.Client:
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+def sanitize_name(name: str) -> str:
+    cleaned = re.sub(r"[^\w\s-]", "", str(name or "Unknown")).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return cleaned or "Unknown"
+
+def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
     try:
-        with smtplib.SMTP(smtp_host, smtp_port) as server:
-            server.starttls()
-            server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        return True, f"Email sent to {to_email}"
-    except Exception as e:
-        return False, f"Email error: {e}"
+        dbx.files_get_metadata(folder_path)
+    except dropbox.exceptions.ApiError:
+        try:
+            dbx.files_create_folder_v2(folder_path)
+        except dropbox.exceptions.ApiError:
+            pass
 
+def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
+    res = dbx.files_list_folder(path, recursive=recursive)
+    entries = list(res.entries)
+    while res.has_more:
+        res = dbx.files_list_folder_continue(res.cursor)
+        entries.extend(res.entries)
+    return entries
 
-def extract_legacy_file(file_bytes: bytes, filename: str) -> tuple[DocumentData | None, str]:
-    api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
+def clean_val(val) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if s.lower() in {"n/a", "na", "none", "null", "nan", "unknown", ""}:
+        return ""
+    return s
+
+def load_master_df() -> pd.DataFrame:
+    dbx = get_dbx()
+    ensure_folder(dbx, BASE_DIR)
+    try:
+        _, res = dbx.files_download(EXCEL_PATH)
+        df = pd.read_excel(io.BytesIO(res.content), dtype=str).fillna("")
+    except dropbox.exceptions.ApiError:
+        df = pd.DataFrame(columns=COLUMNS)
+    for col in COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    return df[COLUMNS]
+
+def save_master_df(df: pd.DataFrame):
+    dbx = get_dbx()
+    ensure_folder(dbx, BASE_DIR)
+    for col in COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    df = df[COLUMNS].fillna("")
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Students")
+    buf.seek(0)
+    dbx.files_upload(buf.read(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
+def upsert_student_record(
+    doc: DocumentData,
+    override_fields: dict | None = None,
+    force_status: str | None = None,
+):
+    df = load_master_df()
+    record = doc.model_dump() if hasattr(doc, "model_dump") else dict(doc)
+
+    if override_fields:
+        for k, v in override_fields.items():
+            if clean_val(v):
+                record[k] = clean_val(v)
+
+    sid = clean_val(record.get("student_id")).upper()
+    usi = clean_val(record.get("usi")).upper()
+    passport = clean_val(record.get("passport_number")).upper()
+    email = clean_val(record.get("email")).lower()
+    full_name = clean_val(record.get("full_name"))
+
+    match_idx = None
+    for idx, row in df.iterrows():
+        if sid and clean_val(row.get("student_id")).upper() == sid:
+            match_idx = idx
+            break
+        if usi and clean_val(row.get("usi")).upper() == usi:
+            match_idx = idx
+            break
+        if passport and clean_val(row.get("passport_number")).upper() == passport:
+            match_idx = idx
+            break
+        if email and clean_val(row.get("email")).lower() == email:
+            match_idx = idx
+            break
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    if match_idx is not None:
+        for col in COLUMNS:
+            if col == "last_updated":
+                df.at[match_idx, col] = now_str
+                continue
+            if col == "application_status":
+                if force_status:
+                    df.at[match_idx, col] = force_status
+                elif not clean_val(df.at[match_idx, col]):
+                    df.at[match_idx, col] = "Pending Review"
+                continue
+            new_val = clean_val(record.get(col))
+            if new_val:
+                if override_fields and col in override_fields and clean_val(override_fields[col]):
+                    df.at[match_idx, col] = clean_val(override_fields[col])
+                else:
+                    df.at[match_idx, col] = new_val
+    else:
+        new_row = {col: clean_val(record.get(col)) for col in COLUMNS}
+        new_row["student_id"] = sid
+        new_row["full_name"] = full_name
+        new_row["application_status"] = force_status or "Pending Review"
+        new_row["last_updated"] = now_str
+        df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+
+    save_master_df(df)
+
+def get_mime_type(filename: str) -> str:
     ext = Path(filename).suffix.lower()
-    mime_map = {
+    return {
         ".pdf": "application/pdf",
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
-    }
-    mime_type = mime_map.get(ext, "application/pdf")
+        ".webp": "image/webp",
+    }.get(ext, "application/octet-stream")
 
-    last_err = ""
-    for model_name in ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.8-flash"]:
+def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
+    client = get_gemini_client()
+    prompt = (
+        "Extract all student admission, identity, contact, address, emergency contact, "
+        "course, intake, visa, and qualification details from this Australian vocational "
+        "education document. Return empty string or N/A for fields not present. "
+        "Format dates as YYYY-MM-DD when possible."
+    )
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=file_bytes, mime_type=get_mime_type(filename)),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=DocumentData,
+            temperature=0.0,
+        ),
+    )
+    return DocumentData.model_validate_json(response.text)
+
+def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 3) -> DocumentData:
+    for attempt in range(retries):
         try:
-            res = client.models.generate_content(
-                model=model_name,
-                contents=[
-                    types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
-                    "Extract all student details from this VTI student document. Preserve leading zeros in phone numbers and postcodes.",
-                ],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=DocumentData,
-                    temperature=0.1,
-                ),
-            )
-            return DocumentData.model_validate_json(res.text), ""
+            return extract_legacy_file(file_bytes, filename)
         except Exception as e:
-            last_err = str(e)
-            if "429" in last_err or "quota" in last_err.lower() or "rate" in last_err.lower():
-                time.sleep(12)
+            err_msg = str(e).lower()
+            if "429" in err_msg or "quota" in err_msg or "rate" in err_msg:
+                time.sleep(5 * (attempt + 1))
             else:
-                time.sleep(1)
-            continue
+                raise e
+    return extract_legacy_file(file_bytes, filename)
 
-    return None, last_err
-
-
-def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: int = 10):
+def run_silent_bulk_import(
+    source_root: str,
+    default_campus: str,
+    batch_limit: int = 10,
+    skip_already_copied: bool = True,
+    student_filter: str = "",
+):
     dbx = get_dbx()
     ensure_folder(dbx, PROCESSED_DIR)
-
-    existing_records = get_all_students()
-    completed_sids = {
-        str(r.get("Student Id", "")).strip().upper()
-        for r in existing_records
-        if is_valid_value(r.get("Passport Number"))
-        or is_valid_value(r.get("Email"))
-        or is_valid_value(r.get("Date Of Birth"))
-    }
-
     try:
-        top_entries = dbx.files_list_folder(source_root).entries
+        top_entries = list_all_entries(dbx, source_root, recursive=False)
     except dropbox.exceptions.ApiError as e:
         st.error(f"Could not open {source_root}: {e}")
         return
@@ -134,99 +264,78 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
     for entry in top_entries:
         if isinstance(entry, dropbox.files.FolderMetadata):
             if "discontinue" in entry.name.lower():
-                sub_entries = dbx.files_list_folder(entry.path_display).entries
-                for sub in sub_entries:
+                for sub in list_all_entries(dbx, entry.path_display, recursive=False):
                     if isinstance(sub, dropbox.files.FolderMetadata):
                         folders_to_process.append((sub.name, sub.path_display, "Discontinued"))
             else:
                 folders_to_process.append((entry.name, entry.path_display, "Enrolled (CoE Issued)"))
 
-    pending_folders = []
-    for folder_label, folder_path, status_tag in folders_to_process:
-        match = re.match(r"^(VTI\w+)\s+(.+)$", folder_label.strip(), re.IGNORECASE)
-        sid = match.group(1).upper() if match else ""
-        if sid and sid in completed_sids:
-            continue
-        pending_folders.append((folder_label, folder_path, status_tag))
+    if student_filter.strip():
+        q = student_filter.strip().lower()
+        folders_to_process = [f for f in folders_to_process if q in f[0].lower()]
 
-    if not pending_folders:
-        st.success("✅ All student folders already have details extracted!")
+    if not folders_to_process:
+        st.warning(f"No matching student folders found in {source_root}.")
         return
 
-    batch = pending_folders[:batch_size]
+    supported_exts = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
     progress = st.progress(0)
     status_box = st.empty()
-    log_box = st.container()
-    priority_words = ("app", "form", "passport", "coe", "offer", "enrol", "student", "id", "bio", "usi")
+    errors_log = []
+    processed_folders = 0
+    total_target = min(len(folders_to_process), batch_limit)
 
-    for idx, (folder_label, folder_path, status_tag) in enumerate(batch, start=1):
-        status_box.info(
-            f"Extracting ({idx}/{len(batch)}) — {len(pending_folders) - idx} remaining after this batch: **{folder_label}**"
-        )
+    for folder_label, folder_path, status_tag in folders_to_process:
+        if processed_folders >= batch_limit:
+            break
+
         match = re.match(r"^(VTI\w+)\s+(.+)$", folder_label.strip(), re.IGNORECASE)
-        if match:
-            sid = match.group(1).upper()
-            parsed_name = match.group(2).strip().title()
-        else:
-            sid = ""
-            parsed_name = folder_label.strip()
+        sid = match.group(1).upper() if match else ""
+        parsed_name = match.group(2).strip().title() if match else folder_label.strip()
 
         dest_folder = f"{PROCESSED_DIR}/{sanitize_name(parsed_name)}"
         ensure_folder(dbx, dest_folder)
 
-        all_files = []
-        res = dbx.files_list_folder(folder_path, recursive=True)
-        all_files.extend(res.entries)
-        while res.has_more:
-            res = dbx.files_list_folder_continue(res.cursor)
-            all_files.extend(res.entries)
-
-        doc_files = [
-            f for f in all_files
-            if isinstance(f, dropbox.files.FileMetadata)
-            and Path(f.name).suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg"}
-            and f.size < 18 * 1024 * 1024
-        ]
-        doc_files.sort(
-            key=lambda f: (
-                0 if any(w in f.name.lower() for w in priority_words) else 1,
-                f.name.lower(),
-            )
-        )
-
-        upsert_student_record(
-            DocumentData(
-                document_type="Legacy Folder Import",
-                student_id=sid,
-                full_name=parsed_name,
-                intake_date="2026",
-                campus_location=default_campus,
-            ),
-            override_fields={
-                "student_id": sid,
-                "full_name": parsed_name,
-                "intake_date": "2026",
-                "campus_location": default_campus,
-            },
-            force_status=status_tag,
-        )
-
-        if not doc_files:
-            log_box.warning(
-                f"⚠️ **{folder_label}**: No PDF/JPG/PNG files under 18MB found (total entries in folder: {len(all_files)})."
-            )
-
-        extracted_ok = 0
-        last_error = ""
-        for f_meta in doc_files[:6]:
-            dest_file_path = f"{dest_folder}/{f_meta.name}"
+        existing_dest_files = set()
+        if skip_already_copied:
             try:
-                _, dl_res = dbx.files_download(f_meta.path_display)
-                file_bytes = dl_res.content
-                dbx.files_upload(file_bytes, dest_file_path, mode=dropbox.files.WriteMode.overwrite)
+                existing_dest_files = {
+                    e.name.lower()
+                    for e in list_all_entries(dbx, dest_folder, recursive=False)
+                    if isinstance(e, dropbox.files.FileMetadata)
+                }
+            except Exception:
+                pass
 
-                doc_data, err_msg = extract_legacy_file(file_bytes, f_meta.name)
-                if doc_data:
+        all_files = [
+            f for f in list_all_entries(dbx, folder_path, recursive=True)
+            if isinstance(f, dropbox.files.FileMetadata)
+        ]
+        files_needing_work = [
+            f for f in all_files
+            if not (skip_already_copied and f.name.lower() in existing_dest_files)
+        ]
+
+        if skip_already_copied and all_files and not files_needing_work:
+            continue
+
+        processed_folders += 1
+        status_box.info(
+            f"⏳ ({processed_folders}/{total_target}) Syncing **{folder_label}** ({len(files_needing_work)} file(s))..."
+        )
+
+        extracted_any = False
+        for f_meta in files_needing_work:
+            try:
+                _, file_res = dbx.files_download(f_meta.path_display)
+                file_bytes = file_res.content
+                dbx.files_upload(
+                    file_bytes,
+                    f"{dest_folder}/{f_meta.name}",
+                    mode=dropbox.files.WriteMode.overwrite,
+                )
+                if Path(f_meta.name).suffix.lower() in supported_exts:
+                    doc_data = extract_with_retry(file_bytes, f_meta.name)
                     upsert_student_record(
                         doc_data,
                         override_fields={
@@ -237,175 +346,204 @@ def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: in
                         },
                         force_status=status_tag,
                     )
-                    extracted_ok += 1
-                elif err_msg:
-                    last_error = f"{f_meta.name}: {err_msg}"
-                time.sleep(3.5)
+                    extracted_any = True
             except Exception as e:
-                last_error = f"{f_meta.name}: {e}"
-                continue
+                errors_log.append(f"{folder_label} → {f_meta.name}: {e}")
 
-        if doc_files and extracted_ok == 0 and last_error:
-            log_box.error(f"❌ **{folder_label}** failed to extract — `{last_error[:180]}`")
+        if not extracted_any and not existing_dest_files:
+            fallback_doc = DocumentData(
+                document_type="Legacy Folder Import",
+                student_id=sid,
+                full_name=parsed_name,
+                intake_date="2026",
+                campus_location=default_campus,
+            )
+            upsert_student_record(fallback_doc, force_status=status_tag)
 
-        progress.progress(idx / len(batch))
+        progress.progress(min(processed_folders / total_target, 1.0))
 
     status_box.empty()
-    remaining_after = max(0, len(pending_folders) - len(batch))
-    st.success(
-        f"✅ Finished batch of {len(batch)} students (0 emails sent). **{remaining_after}** remaining."
-    )
-col_title, col_refresh = st.columns([4, 1])
-with col_title:
-    st.title("📋 VTI Staff Admissions & Enrolment Dashboard")
-    st.caption("Connected to Dropbox: /VTI 2026/VTI-New-Student")
-with col_refresh:
-    if st.button("🔄 Refresh Dropbox", use_container_width=True):
+    st.success(f"✅ Batch complete: synced {processed_folders} student folder(s) (0 emails sent).")
+    if errors_log:
+        with st.expander(f"⚠️ {len(errors_log)} file(s) had errors — click to view"):
+            for err in errors_log:
+                st.write(f"- {err}")
+st.title("🎓 Vocational Training Institute — Staff Admissions Dashboard")
+
+top_bar1, top_bar2 = st.columns([4, 1])
+with top_bar1:
+    st.caption(f"Connected to Dropbox Team Folder: `{BASE_DIR}`")
+with top_bar2:
+    if st.button("🔄 Refresh Data"):
         st.rerun()
 
-with st.expander("📥 Silent Bulk Importer (Legacy Student Folders -> Excel)", expanded=True):
-    st.caption(
-        "Automatically skips already-completed rows and extracts up to 10 blank students per click (0 emails sent)."
-    )
-    imp_col1, imp_col2, imp_col3 = st.columns([2, 1, 1])
-    with imp_col1:
-        legacy_path_input = st.text_input("Dropbox Legacy Folder Path", value=LEGACY_STUDENT_DIR)
-    with imp_col2:
-        default_campus_input = st.selectbox(
-            "Default Campus",
-            ["Melbourne", "East Coast", "Sydney", "Adelaide", "Brisbane"],
+with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
+    st.caption("Copies existing Dropbox folders into processed_docs, extracts student details, and merges them into the master register. Zero emails are sent.")
+    col_b1, col_b2 = st.columns(2)
+    with col_b1:
+        source_folder_path = st.text_input("Dropbox Source Folder Path", value="/VTI 2026/Student Details")
+        student_filter_input = st.text_input("Filter by Student ID or Name (optional, e.g. VTI26M134)", value="")
+    with col_b2:
+        default_import_campus = st.selectbox("Default Campus for Imported Records", CAMPUS_OPTIONS)
+        batch_size = st.number_input("Folders per batch (prevents timeout)", min_value=1, max_value=100, value=10)
+    skip_copied = st.checkbox("Resume mode (skip files already copied to processed_docs)", value=True)
+
+    if st.button("🚀 Run Silent Bulk Import Now"):
+        run_silent_bulk_import(
+            source_root=source_folder_path.strip(),
+            default_campus=default_import_campus,
+            batch_limit=int(batch_size),
+            skip_already_copied=skip_copied,
+            student_filter=student_filter_input,
         )
-    with imp_col3:
-        batch_size_input = st.number_input("Students per Click", min_value=5, max_value=25, value=10, step=5)
 
-    if st.button("🚀 Fill Next Batch of Blank Students Now", type="primary"):
-        run_silent_bulk_import(legacy_path_input.strip(), default_campus_input, int(batch_size_input))
+df = load_master_df()
 
-students = get_all_students()
-df = pd.DataFrame(students) if students else pd.DataFrame()
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Total Students", len(df))
+m2.metric("Enrolled (CoE Issued)", int((df["application_status"] == "Enrolled (CoE Issued)").sum()))
+m3.metric("Pending / Incomplete", int(df["application_status"].isin(["Pending Review", "Documents Incomplete"]).sum()))
+m4.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
 
+st.divider()
 st.subheader("🔍 Cohort Filters & Export")
-if not df.empty:
-    f1, f2, f3, f4 = st.columns(4)
-    courses = sorted([c for c in df.get("Course Or Program", pd.Series()).unique() if c])
-    intakes = sorted([i for i in df.get("Intake Date", pd.Series()).unique() if i])
-    campuses = sorted([c for c in df.get("Campus Location", pd.Series()).unique() if c])
-    statuses = sorted([s for s in df.get("Application Status", pd.Series()).unique() if s])
+f1, f2, f3, f4 = st.columns(4)
 
-    with f1:
-        sel_course = st.multiselect("Course", courses)
-    with f2:
-        sel_intake = st.multiselect("Intake Year / Term", intakes)
-    with f3:
-        sel_campus = st.multiselect("Campus / Location", campuses)
-    with f4:
-        sel_status = st.multiselect("Application Status", statuses)
+with f1:
+    sel_courses = st.multiselect("Course", sorted([c for c in df["course_applied"].unique() if clean_val(c)]))
+with f2:
+    sel_intakes = st.multiselect("Intake Year / Term", sorted([i for i in df["intake_date"].unique() if clean_val(i)]))
+with f3:
+    sel_campuses = st.multiselect("Campus / Location", sorted([c for c in df["campus_location"].unique() if clean_val(c)]))
+with f4:
+    sel_statuses = st.multiselect("Application Status", sorted([s for s in df["application_status"].unique() if clean_val(s)]))
 
-    filtered_df = df.copy()
-    if sel_course:
-        filtered_df = filtered_df[filtered_df["Course Or Program"].isin(sel_course)]
-    if sel_intake:
-        filtered_df = filtered_df[filtered_df["Intake Date"].isin(sel_intake)]
-    if sel_campus:
-        filtered_df = filtered_df[filtered_df["Campus Location"].isin(sel_campus)]
-    if sel_status:
-        filtered_df = filtered_df[filtered_df["Application Status"].isin(sel_status)]
+filtered_df = df.copy()
+if sel_courses:
+    filtered_df = filtered_df[filtered_df["course_applied"].isin(sel_courses)]
+if sel_intakes:
+    filtered_df = filtered_df[filtered_df["intake_date"].isin(sel_intakes)]
+if sel_campuses:
+    filtered_df = filtered_df[filtered_df["campus_location"].isin(sel_campuses)]
+if sel_statuses:
+    filtered_df = filtered_df[filtered_df["application_status"].isin(sel_statuses)]
 
-    display_df = filtered_df.drop(columns=["_row_idx"], errors="ignore")
-    st.dataframe(display_df, use_container_width=True, hide_index=True)
+display_df = filtered_df.copy()
+display_df.columns = [c.replace("_", " ").title() for c in display_df.columns]
+st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-    exp1, exp2 = st.columns(2)
-    with exp1:
-        st.download_button(
-            "⬇️ Download Filtered CSV",
-            data=display_df.to_csv(index=False).encode("utf-8"),
-            file_name="vti_admissions_filtered.csv",
-            mime="text/csv",
-        )
-    with exp2:
-        excel_buf = io.BytesIO()
-        display_df.to_excel(excel_buf, index=False)
-        st.download_button(
-            "⬇️ Download Filtered Excel (.xlsx)",
-            data=excel_buf.getvalue(),
-            file_name="vti_admissions_filtered.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+exp1, exp2 = st.columns(2)
+with exp1:
+    st.download_button(
+        label="⬇️ Download Filtered CSV",
+        data=filtered_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+    )
+with exp2:
+    xlsx_buf = io.BytesIO()
+    with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+        filtered_df.to_excel(writer, index=False, sheet_name="Filtered Students")
+    xlsx_buf.seek(0)
+    st.download_button(
+        label="⬇️ Download Filtered Excel (.xlsx)",
+        data=xlsx_buf.read(),
+        file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
-    st.divider()
-    st.subheader("🗂️ Student Record Review & Actions")
-    student_labels = [
-        f"{row.get('Full Name', 'Unknown')} - {row.get('Student Id', '')} ({row.get('Application Status', '')})"
-        for _, row in filtered_df.iterrows()
-    ]
-    if student_labels:
-        selected_idx = st.selectbox(
-            "Select Student to Inspect or Update:",
-            range(len(student_labels)),
-            format_func=lambda i: student_labels[i],
-        )
-        student = filtered_df.iloc[selected_idx].to_dict()
-        sid_val = student.get("Student Id", "")
-        name_val = student.get("Full Name", "Unknown")
+st.divider()
+st.subheader("📋 Student Record Review & Actions")
 
-        c_info, c_act = st.columns([2, 1])
-        with c_info:
-            st.markdown(f"**Student ID:** `{sid_val}` | **Name:** {name_val}")
-            st.markdown(
-                f"**DOB:** {student.get('Date Of Birth', '')} | **Passport:** {student.get('Passport Number', '')} | **USI:** {student.get('Usi', '')}"
-            )
-            st.markdown(
-                f"**Email:** {student.get('Email', '')} | **Phone:** {student.get('Phone Number', '')}"
-            )
-            st.markdown(
-                f"**Address:** {student.get('Australian Street Address', '')}, {student.get('Australian Suburb City', '')} {student.get('Australian State', '')} {student.get('Australian Postcode', '')}"
-            )
-            st.markdown(
-                f"**Course:** {student.get('Course Or Program', '')} | **Intake:** {student.get('Intake Date', '')} | **Campus:** {student.get('Campus Location', '')}"
-            )
-
-            files = list_student_files(sanitize_name(name_val))
-            if files:
-                st.markdown("**Archived Documents in Dropbox:**")
-                for fname in files:
-                    f_bytes = download_bytes(f"{PROCESSED_DIR}/{sanitize_name(name_val)}/{fname}")
-                    if f_bytes:
-                        st.download_button(
-                            f"📄 {fname}",
-                            data=f_bytes,
-                            file_name=fname,
-                            key=f"dl_{sid_val}_{fname}",
-                        )
-            else:
-                st.caption("No archived files found in processed_docs for this student.")
-
-        with c_act:
-            status_choices = [
-                "New Application / Docs Received",
-                "Documents Incomplete / Requested",
-                "Offer Letter Sent",
-                "Signed Offer & $1,500 Deposit Received",
-                "Enrolled (CoE Issued)",
-                "Discontinued",
-            ]
-            current_status = student.get("Application Status", status_choices[0])
-            default_idx = status_choices.index(current_status) if current_status in status_choices else 0
-            new_status = st.selectbox("Update Status:", status_choices, index=default_idx)
-            notify_student = st.checkbox("Send Email Notification to Student", value=False)
-
-            if st.button("💾 Save Status", type="primary", use_container_width=True):
-                identifier = sid_val or student.get("Passport Number", "") or name_val
-                if update_student_status(identifier, new_status):
-                    st.success(f"Updated {name_val} ({sid_val}) to {new_status}.")
-                    if notify_student and student.get("Email"):
-                        ok, msg = send_workflow_email(
-                            student["Email"],
-                            f"VTI Admissions Update - {sid_val}",
-                            f"Dear {name_val},\n\nYour VTI application ({sid_val}) status has been updated to: {new_status}.\n\nRegards,\nVTI Admissions Team",
-                        )
-                        st.info(msg)
-                    st.rerun()
-                else:
-                    st.error("Could not find matching row in Excel.")
+if df.empty:
+    st.info("No student records found yet.")
 else:
-    st.info("No student records found yet. Click the Silent Bulk Importer above to load legacy folders.")
+    student_labels = [
+        f"{row['student_id'] or 'NO-ID'} — {row['full_name'] or 'Unnamed'} ({row['application_status']})"
+        for _, row in df.iterrows()
+    ]
+    selected_idx = st.selectbox(
+        "Select a student to inspect, edit, or download documents",
+        range(len(df)),
+        format_func=lambda i: student_labels[i],
+    )
+    row = df.iloc[selected_idx]
+    st.markdown(f"### {row['full_name']} (`{row['student_id'] or 'No ID'}`)")
+
+    with st.form(f"edit_student_form_{selected_idx}"):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            ed_sid = st.text_input("Student ID", value=row["student_id"])
+            ed_name = st.text_input("Full Name", value=row["full_name"])
+            ed_dob = st.text_input("Date of Birth", value=row["date_of_birth"])
+            ed_nat = st.text_input("Nationality", value=row["nationality"])
+            ed_pass = st.text_input("Passport Number", value=row["passport_number"])
+            ed_usi = st.text_input("USI", value=row["usi"])
+            ed_email = st.text_input("Email", value=row["email"])
+            ed_phone = st.text_input("Phone Number", value=row["phone_number"])
+        with c2:
+            ed_street = st.text_input("Australian Street Address", value=row["australian_street_address"])
+            ed_suburb = st.text_input("Australian Suburb / City", value=row["australian_suburb_city"])
+            ed_state = st.text_input("Australian State", value=row["australian_state"])
+            ed_post = st.text_input("Australian Postcode", value=row["australian_postcode"])
+            ed_aus_ph = st.text_input("Australian Phone", value=row["australian_phone"])
+            ed_em_name = st.text_input("Emergency Contact Name", value=row["emergency_contact_name"])
+            ed_em_rel = st.text_input("Emergency Contact Relationship", value=row["emergency_contact_relationship"])
+            ed_em_ph = st.text_input("Emergency Contact Phone", value=row["emergency_contact_phone"])
+        with c3:
+            curr_status = row["application_status"] if row["application_status"] in STATUS_OPTIONS else STATUS_OPTIONS[0]
+            ed_status = st.selectbox("Application Status", STATUS_OPTIONS, index=STATUS_OPTIONS.index(curr_status))
+            ed_course = st.text_input("Course Applied", value=row["course_applied"])
+            ed_intake = st.text_input("Intake Year / Term", value=row["intake_date"])
+            ed_campus = st.text_input("Campus / Location", value=row["campus_location"])
+            ed_qual = st.text_input("Previous Qualification", value=row["previous_qualification"])
+            ed_eng_type = st.text_input("English Test Type", value=row["english_test_type"])
+            ed_eng_score = st.text_input("English Test Score", value=row["english_test_score"])
+            ed_visa = st.text_input("Visa Subclass", value=row["visa_subclass"])
+            ed_visa_exp = st.text_input("Visa Expiry Date", value=row["visa_expiry_date"])
+
+        if st.form_submit_button("💾 Save Changes to Master Register"):
+            updates = {
+                "student_id": ed_sid, "full_name": ed_name, "date_of_birth": ed_dob,
+                "nationality": ed_nat, "passport_number": ed_pass, "usi": ed_usi,
+                "email": ed_email, "phone_number": ed_phone,
+                "australian_street_address": ed_street, "australian_suburb_city": ed_suburb,
+                "australian_state": ed_state, "australian_postcode": ed_post,
+                "australian_phone": ed_aus_ph, "emergency_contact_name": ed_em_name,
+                "emergency_contact_relationship": ed_em_rel, "emergency_contact_phone": ed_em_ph,
+                "application_status": ed_status, "course_applied": ed_course,
+                "intake_date": ed_intake, "campus_location": ed_campus,
+                "previous_qualification": ed_qual, "english_test_type": ed_eng_type,
+                "english_test_score": ed_eng_score, "visa_subclass": ed_visa,
+                "visa_expiry_date": ed_visa_exp,
+            }
+            for k, v in updates.items():
+                df.at[selected_idx, k] = v.strip()
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            save_master_df(df)
+            st.success("✅ Student record updated in Dropbox.")
+            st.rerun()
+
+    st.markdown("#### 📁 Uploaded Documents in Dropbox")
+    student_folder = f"{PROCESSED_DIR}/{sanitize_name(row['full_name'])}"
+    dbx = get_dbx()
+    try:
+        doc_entries = [
+            e for e in list_all_entries(dbx, student_folder, recursive=False)
+            if isinstance(e, dropbox.files.FileMetadata)
+        ]
+        if not doc_entries:
+            st.info(f"No files found inside `{student_folder}`.")
+        else:
+            for d_idx, f_meta in enumerate(doc_entries):
+                col_f1, col_f2 = st.columns([4, 1])
+                col_f1.write(f"📄 `{f_meta.name}` ({round(f_meta.size / 1024, 1)} KB)")
+                _, f_res = dbx.files_download(f_meta.path_display)
+                col_f2.download_button(
+                    label="Download",
+                    data=f_res.content,
+                    file_name=f_meta.name,
+                    key=f"dl_{selected_idx}_{d_idx}_{f_meta.name}",
+                )
+    except dropbox.exceptions.ApiError:
+        st.info(f"Folder `{student_folder}` not created yet.")
