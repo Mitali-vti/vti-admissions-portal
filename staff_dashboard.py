@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import smtplib
 import tempfile
+import time
 import dropbox
 from google import genai
 from google.genai import types
@@ -17,6 +18,7 @@ from dropbox_utils import (
     ensure_folder,
     get_all_students,
     get_dbx,
+    is_valid_value,
     list_student_files,
     sanitize_name,
     update_student_status,
@@ -30,7 +32,6 @@ st.set_page_config(
     layout="wide",
 )
 
-# Password Protection
 STAFF_PW = st.secrets.get("STAFF_PASSWORD", "VTI2026")
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
@@ -72,7 +73,7 @@ def send_workflow_email(to_email: str, subject: str, body: str) -> tuple[bool, s
         return False, f"Email error: {e}"
 
 
-def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
+def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData | None:
     api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
     client = genai.Client(api_key=api_key) if api_key else genai.Client()
     suffix = Path(filename).suffix.lower() or ".pdf"
@@ -82,7 +83,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
         tmp_path = tmp.name
 
     try:
-        for model_name in ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+        for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash"]:
             uploaded_ref = None
             try:
                 uploaded_ref = client.files.upload(file=tmp_path)
@@ -100,6 +101,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
                 )
                 return DocumentData.model_validate_json(res.text)
             except Exception:
+                time.sleep(3)
                 continue
             finally:
                 if uploaded_ref:
@@ -111,12 +113,19 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
-    return DocumentData(document_type="Legacy Import", full_name="Unknown")
+    return None
 
 
-def run_silent_bulk_import(source_root: str, default_campus: str):
+def run_silent_bulk_import(source_root: str, default_campus: str, batch_size: int = 15):
     dbx = get_dbx()
     ensure_folder(dbx, PROCESSED_DIR)
+
+    existing_records = get_all_students()
+    completed_sids = {
+        str(r.get("Student Id", "")).strip().upper()
+        for r in existing_records
+        if is_valid_value(r.get("Passport Number")) and is_valid_value(r.get("Email"))
+    }
 
     try:
         top_entries = dbx.files_list_folder(source_root).entries
@@ -135,17 +144,27 @@ def run_silent_bulk_import(source_root: str, default_campus: str):
             else:
                 folders_to_process.append((entry.name, entry.path_display, "Enrolled (CoE Issued)"))
 
-    if not folders_to_process:
-        st.warning(f"No student subfolders found inside {source_root}.")
+    pending_folders = []
+    for folder_label, folder_path, status_tag in folders_to_process:
+        match = re.match(r"^(VTI\w+)\s+(.+)$", folder_label.strip(), re.IGNORECASE)
+        sid = match.group(1).upper() if match else ""
+        if sid and sid in completed_sids:
+            continue
+        pending_folders.append((folder_label, folder_path, status_tag))
+
+    if not pending_folders:
+        st.success("✅ All student folders already have full details extracted!")
         return
 
+    batch = pending_folders[:batch_size]
     progress = st.progress(0)
     status_box = st.empty()
-    imported_count = 0
     priority_words = ("app", "form", "passport", "coe", "offer", "enrol", "student", "id")
 
-    for idx, (folder_label, folder_path, status_tag) in enumerate(folders_to_process, start=1):
-        status_box.info(f"Scanning ({idx}/{len(folders_to_process)}): **{folder_label}**...")
+    for idx, (folder_label, folder_path, status_tag) in enumerate(batch, start=1):
+        status_box.info(
+            f"Extracting ({idx}/{len(batch)}) — {len(pending_folders) - idx} remaining after this batch: **{folder_label}**"
+        )
         match = re.match(r"^(VTI\w+)\s+(.+)$", folder_label.strip(), re.IGNORECASE)
         if match:
             sid = match.group(1).upper()
@@ -193,7 +212,7 @@ def run_silent_bulk_import(source_root: str, default_campus: str):
             force_status=status_tag,
         )
 
-        for f_meta in doc_files[:4]:
+        for f_meta in doc_files[:3]:
             dest_file_path = f"{dest_folder}/{f_meta.name}"
             try:
                 _, dl_res = dbx.files_download(f_meta.path_display)
@@ -201,24 +220,28 @@ def run_silent_bulk_import(source_root: str, default_campus: str):
                 dbx.files_upload(file_bytes, dest_file_path, mode=dropbox.files.WriteMode.overwrite)
 
                 doc_data = extract_legacy_file(file_bytes, f_meta.name)
-                upsert_student_record(
-                    doc_data,
-                    override_fields={
-                        "student_id": sid,
-                        "full_name": parsed_name,
-                        "intake_date": "2026",
-                        "campus_location": default_campus,
-                    },
-                    force_status=status_tag,
-                )
+                if doc_data:
+                    upsert_student_record(
+                        doc_data,
+                        override_fields={
+                            "student_id": sid,
+                            "full_name": parsed_name,
+                            "intake_date": "2026",
+                            "campus_location": default_campus,
+                        },
+                        force_status=status_tag,
+                    )
+                time.sleep(2.5)
             except Exception:
                 continue
 
-        imported_count += 1
-        progress.progress(idx / len(folders_to_process))
+        progress.progress(idx / len(batch))
 
     status_box.empty()
-    st.success(f"✅ Silently imported & extracted {imported_count} student folders (0 emails sent).")
+    remaining_after = max(0, len(pending_folders) - len(batch))
+    st.success(
+        f"✅ Extracted {len(batch)} students (0 emails sent). **{remaining_after}** blank students remaining—click the button again to process the next batch!"
+    )
 col_title, col_refresh = st.columns([4, 1])
 with col_title:
     st.title("📋 VTI Staff Admissions & Enrolment Dashboard")
@@ -227,11 +250,11 @@ with col_refresh:
     if st.button("🔄 Refresh Dropbox", use_container_width=True):
         st.rerun()
 
-with st.expander("📥 Silent Bulk Importer (Legacy Student Folders -> Excel)", expanded=False):
+with st.expander("📥 Silent Bulk Importer (Legacy Student Folders -> Excel)", expanded=True):
     st.caption(
-        "Scans all VTI26M... folders (including subfolders & Discontinue) into extracted_data.xlsx without sending any emails."
+        "Automatically skips already-completed rows and extracts up to 15 blank students per click (0 emails sent)."
     )
-    imp_col1, imp_col2 = st.columns([3, 1])
+    imp_col1, imp_col2, imp_col3 = st.columns([2, 1, 1])
     with imp_col1:
         legacy_path_input = st.text_input("Dropbox Legacy Folder Path", value=LEGACY_STUDENT_DIR)
     with imp_col2:
@@ -239,8 +262,11 @@ with st.expander("📥 Silent Bulk Importer (Legacy Student Folders -> Excel)", 
             "Default Campus",
             ["Melbourne", "East Coast", "Sydney", "Adelaide", "Brisbane"],
         )
-    if st.button("🚀 Transport Legacy UIDs & Fill Excel Now", type="primary"):
-        run_silent_bulk_import(legacy_path_input.strip(), default_campus_input)
+    with imp_col3:
+        batch_size_input = st.number_input("Students per Click", min_value=5, max_value=30, value=15, step=5)
+
+    if st.button("🚀 Fill Next Batch of Blank Students Now", type="primary"):
+        run_silent_bulk_import(legacy_path_input.strip(), default_campus_input, int(batch_size_input))
         st.rerun()
 
 students = get_all_students()
