@@ -254,23 +254,38 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     )
     return DocumentData.model_validate_json(response.text)
 
-def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 3) -> DocumentData:
+def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> DocumentData:
     for attempt in range(retries):
         try:
             return extract_legacy_file(file_bytes, filename)
         except Exception as e:
             err_msg = str(e).lower()
-            if "429" in err_msg or "quota" in err_msg or "rate" in err_msg:
+            if any(k in err_msg for k in ["429", "503", "unavailable", "quota", "rate", "overloaded"]):
                 time.sleep(5 * (attempt + 1))
             else:
                 raise e
     return extract_legacy_file(file_bytes, filename)
 
+def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
+    """Returns (incomplete_sids, incomplete_names) for rows missing Passport, USI, Email, or Course."""
+    incomplete_sids = set()
+    incomplete_names = set()
+    key_fields = ["passport_number", "usi", "email", "course_applied"]
+    for _, r in df.iterrows():
+        if any(not clean_val(r.get(f)) for f in key_fields):
+            sid = clean_val(r.get("student_id")).upper()
+            name = clean_val(r.get("full_name")).lower()
+            if sid:
+                incomplete_sids.add(sid)
+            if name:
+                incomplete_names.add(name)
+    return incomplete_sids, incomplete_names
+
 def run_silent_bulk_import(
     source_root: str,
     default_campus: str,
     batch_limit: int = 10,
-    skip_already_copied: bool = True,
+    import_mode: str = "Only incomplete rows (missing Passport/USI/Email/Course)",
     student_filter: str = "",
 ):
     dbx = get_dbx()
@@ -299,6 +314,11 @@ def run_silent_bulk_import(
         st.warning(f"No matching student folders found in {source_root}.")
         return
 
+    current_df = load_master_df()
+    existing_sids = {clean_val(s).upper() for s in current_df["student_id"] if clean_val(s)}
+    existing_names = {clean_val(n).lower() for n in current_df["full_name"] if clean_val(n)}
+    inc_sids, inc_names = get_incomplete_student_keys(current_df)
+
     supported_exts = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
     progress = st.progress(0)
     status_box = st.empty()
@@ -314,39 +334,30 @@ def run_silent_bulk_import(
         sid = match.group(1).upper() if match else ""
         parsed_name = match.group(2).strip().title() if match else folder_label.strip()
 
+        is_known = (sid and sid in existing_sids) or (parsed_name.lower() in existing_names)
+        is_incomplete = (not is_known) or (sid and sid in inc_sids) or (parsed_name.lower() in inc_names)
+
+        if not student_filter.strip():
+            if import_mode.startswith("Only incomplete") and not is_incomplete:
+                continue
+            if import_mode.startswith("Only brand-new") and is_known:
+                continue
+
         dest_folder = f"{PROCESSED_DIR}/{sanitize_name(parsed_name)}"
         ensure_folder(dbx, dest_folder)
-
-        existing_dest_files = set()
-        if skip_already_copied:
-            try:
-                existing_dest_files = {
-                    e.name.lower()
-                    for e in list_all_entries(dbx, dest_folder, recursive=False)
-                    if isinstance(e, dropbox.files.FileMetadata)
-                }
-            except Exception:
-                pass
 
         all_files = [
             f for f in list_all_entries(dbx, folder_path, recursive=True)
             if isinstance(f, dropbox.files.FileMetadata)
         ]
-        files_needing_work = [
-            f for f in all_files
-            if not (skip_already_copied and f.name.lower() in existing_dest_files)
-        ]
-
-        if skip_already_copied and all_files and not files_needing_work:
-            continue
 
         processed_folders += 1
         status_box.info(
-            f"⏳ ({processed_folders}/{total_target}) Syncing **{folder_label}** ({len(files_needing_work)} file(s))..."
+            f"⏳ ({processed_folders}/{total_target}) Extracting **{folder_label}** ({len(all_files)} file(s))..."
         )
 
         extracted_any = False
-        for f_meta in files_needing_work:
+        for f_meta in all_files:
             try:
                 _, file_res = dbx.files_download(f_meta.path_display)
                 file_bytes = file_res.content
@@ -371,7 +382,7 @@ def run_silent_bulk_import(
             except Exception as e:
                 errors_log.append(f"{folder_label} → {f_meta.name}: {e}")
 
-        if not extracted_any and not existing_dest_files:
+        if not extracted_any:
             fallback_doc = DocumentData(
                 document_type="Legacy Folder Import",
                 student_id=sid,
@@ -399,7 +410,7 @@ with top_bar2:
         st.rerun()
 
 with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
-    st.caption("Copies existing Dropbox folders into processed_docs, extracts student details, and merges them into the master register. Zero emails are sent.")
+    st.caption("Copies existing Dropbox folders into processed_docs, extracts student details with automatic 503/429 retry, and merges them into the master register. Zero emails are sent.")
     col_b1, col_b2 = st.columns(2)
     with col_b1:
         source_folder_path = st.text_input("Dropbox Source Folder Path", value="/VTI 2026/Student Details")
@@ -407,14 +418,21 @@ with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"
     with col_b2:
         default_import_campus = st.selectbox("Default Campus for Imported Records", CAMPUS_OPTIONS)
         batch_size = st.number_input("Folders per batch (prevents timeout)", min_value=1, max_value=100, value=10)
-    skip_copied = st.checkbox("Resume mode (skip files already copied to processed_docs)", value=True)
+    import_mode_choice = st.selectbox(
+        "Batch Selection Mode (ignored when Filter box is filled)",
+        [
+            "Only incomplete rows (missing Passport/USI/Email/Course)",
+            "Only brand-new folders not yet in Excel",
+            "Force re-extract all folders",
+        ],
+    )
 
     if st.button("🚀 Run Silent Bulk Import Now"):
         run_silent_bulk_import(
             source_root=source_folder_path.strip(),
             default_campus=default_import_campus,
             batch_limit=int(batch_size),
-            skip_already_copied=skip_copied,
+            import_mode=import_mode_choice,
             student_filter=student_filter_input,
         )
 
