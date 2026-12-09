@@ -241,7 +241,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
         "Format dates as YYYY-MM-DD when possible."
     )
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[
             types.Part.from_bytes(data=file_bytes, mime_type=get_mime_type(filename)),
             prompt,
