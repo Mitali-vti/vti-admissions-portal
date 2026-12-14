@@ -1,8 +1,11 @@
 import io
 import os
 import re
+import smtplib
 import time
 from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from pathlib import Path
 
 import dropbox
@@ -20,6 +23,7 @@ st.set_page_config(
     layout="wide",
 )
 
+
 def check_password() -> bool:
     if st.session_state.get("staff_authenticated"):
         return True
@@ -34,12 +38,17 @@ def check_password() -> bool:
             st.error("Incorrect password.")
     return False
 
+
 if not check_password():
     st.stop()
 
 BASE_DIR = "/VTI 2026/VTI-New-Student"
 EXCEL_PATH = f"{BASE_DIR}/extracted_data.xlsx"
 PROCESSED_DIR = f"{BASE_DIR}/processed_docs"
+LEGACY_DIRS = [
+    "/VTI 2026/Student Details",
+    "/VTI 2026/Student Details/Discontinue",
+]
 
 CAMPUS_OPTIONS = [
     "Melbourne CBD Campus",
@@ -68,6 +77,7 @@ COLUMNS = [
     "visa_expiry_date", "last_updated",
 ]
 
+
 @st.cache_resource
 def get_dbx() -> dropbox.Dropbox:
     raw_dbx = dropbox.Dropbox(
@@ -79,14 +89,15 @@ def get_dbx() -> dropbox.Dropbox:
     root_ns = account.root_info.root_namespace_id
     return raw_dbx.with_path_root(PathRoot.root(root_ns))
 
+
 @st.cache_resource
 def get_gemini_client() -> genai.Client:
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-
 def sanitize_name(name: str) -> str:
     cleaned = re.sub(r"[^\w\s-]", "", str(name or "Unknown")).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
     return cleaned or "Unknown"
+
 
 def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
     try:
@@ -97,6 +108,7 @@ def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
         except dropbox.exceptions.ApiError:
             pass
 
+
 def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
     res = dbx.files_list_folder(path, recursive=recursive)
     entries = list(res.entries)
@@ -104,6 +116,7 @@ def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
         res = dbx.files_list_folder_continue(res.cursor)
         entries.extend(res.entries)
     return entries
+
 
 def clean_val(val) -> str:
     if val is None:
@@ -113,6 +126,69 @@ def clean_val(val) -> str:
         return ""
     return s
 
+
+def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -> str | None:
+    sid = clean_val(student_id).upper()
+    name_clean = clean_val(full_name).lower()
+    name_snake = sanitize_name(full_name).lower() if name_clean else ""
+
+    for root in [PROCESSED_DIR] + LEGACY_DIRS:
+        try:
+            entries = list_all_entries(dbx, root, recursive=False)
+        except dropbox.exceptions.ApiError:
+            continue
+
+        folders = [e for e in entries if isinstance(e, dropbox.files.FolderMetadata)]
+        if sid:
+            for f in folders:
+                if f.name.upper().startswith(sid):
+                    return f.path_display
+        if name_clean:
+            for f in folders:
+                fname_low = f.name.lower()
+                if fname_low == name_clean or fname_low == name_snake or name_clean in fname_low or name_snake in fname_low:
+                    return f.path_display
+    return None
+
+
+def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
+    year_match = re.search(r"20(\d{2})", str(intake_date))
+    yy = year_match.group(1) if year_match else "26"
+    prefix = f"VTI{yy}M"
+
+    existing_nums = []
+    if "student_id" in df.columns:
+        for val in df["student_id"].dropna().astype(str):
+            m = re.match(rf"^{prefix}(\d+)$", val.strip().upper())
+            if m:
+                existing_nums.append(int(m.group(1)))
+
+    next_num = (max(existing_nums) + 1) if existing_nums else 100
+    return f"{prefix}{next_num}"
+
+
+def send_admissions_email(to_email: str, subject: str, body_text: str) -> tuple[bool, str]:
+    if not clean_val(to_email) or "@" not in str(to_email):
+        return False, "No valid student email address on file."
+    try:
+        smtp_user = st.secrets["EMAIL_USER"]
+        smtp_pass = st.secrets["EMAIL_APP_PASSWORD"]
+        smtp_host = st.secrets.get("EMAIL_HOST", "https://gmail.com")
+        smtp_port = int(st.secrets.get("EMAIL_PORT", 587))
+
+        msg = MIMEMultipart()
+        msg["From"] = f"VTI Admissions <{smtp_user}>"
+        msg["To"] = to_email.strip()
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body_text, "plain"))
+
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+        return True, f"Email sent to {to_email.strip()}"
+    except Exception as e:
+        return False, f"Email skipped ({e})"
 def load_master_df() -> pd.DataFrame:
     dbx = get_dbx()
     ensure_folder(dbx, BASE_DIR)
@@ -147,6 +223,7 @@ def load_master_df() -> pd.DataFrame:
 
     return clean_df[COLUMNS]
 
+
 def save_master_df(df: pd.DataFrame):
     dbx = get_dbx()
     ensure_folder(dbx, BASE_DIR)
@@ -159,6 +236,8 @@ def save_master_df(df: pd.DataFrame):
         df.to_excel(writer, index=False, sheet_name="Students")
     buf.seek(0)
     dbx.files_upload(buf.read(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
+
+
 def upsert_student_record(
     doc: DocumentData,
     override_fields: dict | None = None,
@@ -194,7 +273,6 @@ def upsert_student_record(
             break
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-
     if match_idx is not None:
         for col in COLUMNS:
             if col == "last_updated":
@@ -221,7 +299,6 @@ def upsert_student_record(
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
     save_master_df(df)
-
 def get_mime_type(filename: str) -> str:
     ext = Path(filename).suffix.lower()
     return {
@@ -232,6 +309,7 @@ def get_mime_type(filename: str) -> str:
         ".webp": "image/webp",
     }.get(ext, "application/octet-stream")
 
+
 def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     client = get_gemini_client()
     prompt = (
@@ -241,7 +319,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
         "Format dates as YYYY-MM-DD when possible."
     )
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model="gemini-2.5-flash",
         contents=[
             types.Part.from_bytes(data=file_bytes, mime_type=get_mime_type(filename)),
             prompt,
@@ -253,6 +331,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
         ),
     )
     return DocumentData.model_validate_json(response.text)
+
 
 def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> DocumentData:
     for attempt in range(retries):
@@ -266,8 +345,8 @@ def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> Do
                 raise e
     return extract_legacy_file(file_bytes, filename)
 
+
 def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
-    """Returns (incomplete_sids, incomplete_names) for rows missing Passport, USI, Email, or Course."""
     incomplete_sids = set()
     incomplete_names = set()
     key_fields = ["passport_number", "usi", "email", "course_applied"]
@@ -280,6 +359,7 @@ def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
             if name:
                 incomplete_names.add(name)
     return incomplete_sids, incomplete_names
+
 
 def run_silent_bulk_import(
     source_root: str,
@@ -343,7 +423,8 @@ def run_silent_bulk_import(
             if import_mode.startswith("Only brand-new") and is_known:
                 continue
 
-        dest_folder = f"{PROCESSED_DIR}/{sanitize_name(parsed_name)}"
+        folder_prefix = f"{sid}_{sanitize_name(parsed_name)}" if sid else sanitize_name(parsed_name)
+        dest_folder = f"{PROCESSED_DIR}/{folder_prefix}"
         ensure_folder(dbx, dest_folder)
 
         all_files = [
@@ -410,11 +491,14 @@ with top_bar2:
         st.rerun()
 
 with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
-    st.caption("Copies existing Dropbox folders into processed_docs, extracts student details with automatic 503/429 retry, and merges them into the master register. Zero emails are sent.")
+    st.caption(
+        "Copies existing Dropbox folders into processed_docs, extracts student details with automatic 503/429 retry, "
+        "and merges them into the master register. Zero emails are sent."
+    )
     col_b1, col_b2 = st.columns(2)
     with col_b1:
         source_folder_path = st.text_input("Dropbox Source Folder Path", value="/VTI 2026/Student Details")
-        student_filter_input = st.text_input("Filter by Student ID or Name (optional, e.g. VTI26M134)", value="")
+        student_filter_input = st.text_input("Filter by Student ID or Name (optional, e.g. VTI26M148)", value="")
     with col_b2:
         default_import_campus = st.selectbox("Default Campus for Imported Records", CAMPUS_OPTIONS)
         batch_size = st.number_input("Folders per batch (prevents timeout)", min_value=1, max_value=100, value=10)
@@ -562,27 +646,105 @@ else:
             save_master_df(df)
             st.success("✅ Student record updated in Dropbox.")
             st.rerun()
+    st.markdown("#### 🎓 Admissions Workflow Actions")
+    dbx = get_dbx()
+    act1, act2, act3 = st.columns(3)
+
+    with act1:
+        if st.button("✉️ Send Offer Letter", use_container_width=True, key=f"offer_{selected_idx}"):
+            s_name = clean_val(row["full_name"]) or "Student"
+            s_email = clean_val(row["email"])
+            s_course = clean_val(row["course_applied"]) or "your selected course"
+            s_intake = clean_val(row["intake_date"]) or "upcoming intake"
+
+            subj = f"Letter of Offer – Vocational Training Institute ({s_name})"
+            body = (
+                f"Dear {s_name},\n\n"
+                f"Congratulations! Your application for {s_course} ({s_intake}) at "
+                f"Vocational Training Institute (VTI) has been assessed and approved.\n\n"
+                f"Please review your Letter of Offer and proceed with your initial tuition deposit "
+                f"to finalize your Confirmation of Enrolment (CoE).\n\n"
+                f"Kind regards,\nAdmissions Team\nVocational Training Institute (VTI)"
+            )
+            ok, msg = send_admissions_email(s_email, subj, body)
+            df.at[selected_idx, "application_status"] = "Offer Letter Sent"
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            save_master_df(df)
+            if ok:
+                st.success(f"✅ Status set to **Offer Letter Sent** & {msg}")
+            else:
+                st.warning(f"⚠️ Status set to **Offer Letter Sent**, {msg}")
+            st.rerun()
+
+    with act2:
+        if st.button("✅ Verify Deposit & Issue CoE", use_container_width=True, key=f"coe_{selected_idx}"):
+            s_name = clean_val(row["full_name"]) or "Student"
+            s_email = clean_val(row["email"])
+            s_intake = clean_val(row["intake_date"]) or "2026"
+            curr_sid = clean_val(row["student_id"]).upper()
+
+            new_sid = curr_sid if curr_sid.startswith("VTI") else generate_next_student_id(df, s_intake)
+            df.at[selected_idx, "student_id"] = new_sid
+            df.at[selected_idx, "application_status"] = "Enrolled (CoE Issued)"
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            existing_folder = find_student_folder(dbx, curr_sid, s_name)
+            target_folder = f"{PROCESSED_DIR}/{new_sid}_{sanitize_name(s_name)}"
+            if existing_folder and existing_folder.startswith(PROCESSED_DIR) and existing_folder != target_folder:
+                try:
+                    dbx.files_move_v2(existing_folder, target_folder)
+                except dropbox.exceptions.ApiError:
+                    pass
+
+            save_master_df(df)
+            subj = f"Confirmation of Enrolment (CoE) Issued – {new_sid}"
+            body = (
+                f"Dear {s_name},\n\n"
+                f"We confirm receipt of your tuition deposit. Your Confirmation of Enrolment (CoE) "
+                f"has now been issued.\n\n"
+                f"Your Official VTI Student ID: {new_sid}\n\n"
+                f"Welcome to Vocational Training Institute!\n\n"
+                f"Kind regards,\nAdmissions Team\nVocational Training Institute (VTI)"
+            )
+            ok, msg = send_admissions_email(s_email, subj, body)
+            st.success(f"✅ Assigned **{new_sid}** & set status to **Enrolled (CoE Issued)** ({msg})")
+            st.rerun()
+
+    with act3:
+        if st.button("🚫 Mark as Discontinued", use_container_width=True, key=f"disc_{selected_idx}"):
+            df.at[selected_idx, "application_status"] = "Discontinued"
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            save_master_df(df)
+            st.warning("Status updated to **Discontinued**.")
+            st.rerun()
 
     st.markdown("#### 📁 Uploaded Documents in Dropbox")
-    student_folder = f"{PROCESSED_DIR}/{sanitize_name(row['full_name'])}"
-    dbx = get_dbx()
-    try:
-        doc_entries = [
-            e for e in list_all_entries(dbx, student_folder, recursive=False)
-            if isinstance(e, dropbox.files.FileMetadata)
-        ]
-        if not doc_entries:
-            st.info(f"No files found inside `{student_folder}`.")
-        else:
-            for d_idx, f_meta in enumerate(doc_entries):
-                col_f1, col_f2 = st.columns([4, 1])
-                col_f1.write(f"📄 `{f_meta.name}` ({round(f_meta.size / 1024, 1)} KB)")
-                _, f_res = dbx.files_download(f_meta.path_display)
-                col_f2.download_button(
-                    label="Download",
-                    data=f_res.content,
-                    file_name=f_meta.name,
-                    key=f"dl_{selected_idx}_{d_idx}_{f_meta.name}",
-                )
-    except dropbox.exceptions.ApiError:
-        st.info(f"Folder `{student_folder}` not created yet.")
+    matched_folder = find_student_folder(dbx, row["student_id"], row["full_name"])
+
+    if not matched_folder:
+        st.info(
+            f"No folder found yet in `processed_docs` or `Student Details` for "
+            f"**{row['student_id'] or 'No ID'} — {row['full_name']}**."
+        )
+    else:
+        st.caption(f"Connected Folder: `{matched_folder}`")
+        try:
+            doc_entries = [
+                e for e in list_all_entries(dbx, matched_folder, recursive=True)
+                if isinstance(e, dropbox.files.FileMetadata)
+            ]
+            if not doc_entries:
+                st.info(f"No files found inside `{matched_folder}`.")
+            else:
+                for d_idx, f_meta in enumerate(doc_entries):
+                    col_f1, col_f2 = st.columns([4, 1])
+                    col_f1.write(f"📄 `{f_meta.name}` ({round(f_meta.size / 1024, 1)} KB)")
+                    _, f_res = dbx.files_download(f_meta.path_display)
+                    col_f2.download_button(
+                        label="Download",
+                        data=f_res.content,
+                        file_name=f_meta.name,
+                        key=f"dl_{selected_idx}_{d_idx}_{f_meta.id}",
+                    )
+        except dropbox.exceptions.ApiError as e:
+            st.error(f"Could not read files from `{matched_folder}`: {e}")
