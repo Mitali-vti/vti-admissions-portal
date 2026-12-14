@@ -437,12 +437,11 @@ def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
             if name:
                 incomplete_names.add(name)
     return incomplete_sids, incomplete_names
-
 def run_silent_bulk_import(
     source_root: str,
     default_campus: str,
-    batch_limit: int = 10,
-    import_mode: str = "Only incomplete rows (missing Passport/USI/Email/Course)",
+    batch_limit: int = 25,
+    import_mode: str = "Only brand-new folders not yet in Excel",
     student_filter: str = "",
 ):
     dbx = get_dbx()
@@ -589,12 +588,12 @@ with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"
         student_filter_input = st.text_input("Filter by Student ID or Name (optional, e.g. VTI26M148)", value="")
     with col_b2:
         default_import_campus = st.selectbox("Default Campus for Imported Records", CAMPUS_OPTIONS)
-        batch_size = st.number_input("Folders per batch (prevents timeout)", min_value=1, max_value=100, value=10)
+        batch_size = st.number_input("Folders per batch (prevents timeout)", min_value=1, max_value=100, value=25)
     import_mode_choice = st.selectbox(
         "Batch Selection Mode (ignored when Filter box is filled)",
         [
-            "Only incomplete rows (missing Passport/USI/Email/Course)",
             "Only brand-new folders not yet in Excel",
+            "Only incomplete rows (missing Passport/USI/Email/Course)",
             "Force re-extract all folders",
         ],
     )
@@ -610,21 +609,45 @@ with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"
 
 df = load_master_df()
 
-m1, m2, m3, m4 = st.columns(4)
+def is_within_last_7_days(ts_str: str) -> bool:
+    s = clean_val(ts_str)
+    if not s:
+        return False
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s[:16], fmt)
+            return (datetime.now() - dt).days <= 7
+        except ValueError:
+            continue
+    return False
+
+recent_df = df[df["last_updated"].apply(is_within_last_7_days)].copy()
+
+m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("Total Students", len(df))
-m2.metric("Enrolled (CoE Issued)", int((df["application_status"] == "Enrolled (CoE Issued)").sum()))
-m3.metric("Pending / Incomplete", int(df["application_status"].isin(["Pending Review", "Documents Incomplete"]).sum()))
-m4.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
+m2.metric("🆕 New (Last 7 Days)", len(recent_df))
+m3.metric("Enrolled (CoE Issued)", int((df["application_status"] == "Enrolled (CoE Issued)").sum()))
+m4.metric("Pending / Incomplete", int(df["application_status"].isin(["Pending Review", "Documents Incomplete", "New Application / Docs Received"]).sum()))
+m5.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
 
 st.divider()
-st.subheader("🔍 Cohort Filters & Export")
+st.subheader("🆕 New Enrolments & Applications (Last 7 Days)")
+if recent_df.empty:
+    st.info("No new enrolments recorded in the last 7 days.")
+else:
+    recent_display = recent_df.drop(columns=["full_name"]).copy()
+    recent_display.columns = [c.replace("_", " ").title() for c in recent_display.columns]
+    st.dataframe(recent_display, use_container_width=True, hide_index=True)
+
+st.divider()
+st.subheader("🔍 Cohort Filters & Export (Select a Course to View Students)")
 f1, f2, f3, f4 = st.columns(4)
 
 all_course_choices = sorted(set(COURSE_OPTIONS + [c for c in df["course_applied"].unique() if clean_val(c)]))
 all_campus_choices = sorted(set(CAMPUS_OPTIONS + [c for c in df["campus_location"].unique() if clean_val(c)]))
 
 with f1:
-    sel_courses = st.multiselect("Course", all_course_choices)
+    sel_courses = st.multiselect("Course *", all_course_choices)
 with f2:
     sel_intakes = st.multiselect("Intake Year / Term", sorted([i for i in df["intake_date"].unique() if clean_val(i)]))
 with f3:
@@ -632,40 +655,43 @@ with f3:
 with f4:
     sel_statuses = st.multiselect("Application Status", sorted([s for s in df["application_status"].unique() if clean_val(s)]))
 
-filtered_df = df.copy()
-if sel_courses:
-    filtered_df = filtered_df[filtered_df["course_applied"].isin(sel_courses)]
-if sel_intakes:
-    filtered_df = filtered_df[filtered_df["intake_date"].isin(sel_intakes)]
-if sel_campuses:
-    filtered_df = filtered_df[filtered_df["campus_location"].isin(sel_campuses)]
-if sel_statuses:
-    filtered_df = filtered_df[filtered_df["application_status"].isin(sel_statuses)]
+if not sel_courses and not sel_intakes and not sel_campuses and not sel_statuses:
+    st.info("👆 Select a **Course** above to view and export students enrolled in that course.")
+    filtered_df = df.iloc[0:0].copy()
+else:
+    filtered_df = df.copy()
+    if sel_courses:
+        filtered_df = filtered_df[filtered_df["course_applied"].isin(sel_courses)]
+    if sel_intakes:
+        filtered_df = filtered_df[filtered_df["intake_date"].isin(sel_intakes)]
+    if sel_campuses:
+        filtered_df = filtered_df[filtered_df["campus_location"].isin(sel_campuses)]
+    if sel_statuses:
+        filtered_df = filtered_df[filtered_df["application_status"].isin(sel_statuses)]
 
-display_df = filtered_df.drop(columns=["full_name"]).copy()
-display_df.columns = [c.replace("_", " ").title() for c in display_df.columns]
-st.dataframe(display_df, use_container_width=True, hide_index=True)
+    display_df = filtered_df.drop(columns=["full_name"]).copy()
+    display_df.columns = [c.replace("_", " ").title() for c in display_df.columns]
+    st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-exp1, exp2 = st.columns(2)
-with exp1:
-    st.download_button(
-        label="⬇️ Download Filtered CSV",
-        data=filtered_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.csv",
-        mime="text/csv",
-    )
-with exp2:
-    xlsx_buf = io.BytesIO()
-    with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
-        filtered_df.to_excel(writer, index=False, sheet_name="Filtered Students")
-    xlsx_buf.seek(0)
-    st.download_button(
-        label="⬇️ Download Filtered Excel (.xlsx)",
-        data=xlsx_buf.read(),
-        file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-
+    exp1, exp2 = st.columns(2)
+    with exp1:
+        st.download_button(
+            label="⬇️ Download Filtered CSV",
+            data=filtered_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
+    with exp2:
+        xlsx_buf = io.BytesIO()
+        with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+            filtered_df.to_excel(writer, index=False, sheet_name="Filtered Students")
+        xlsx_buf.seek(0)
+        st.download_button(
+            label="⬇️ Download Filtered Excel (.xlsx)",
+            data=xlsx_buf.read(),
+            file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 st.divider()
 st.subheader("📋 Student Record Review & Actions")
 
@@ -806,6 +832,7 @@ else:
             ok, msg = send_admissions_email(s_email, subj, body)
             st.success(f"✅ Assigned **{new_sid}** & set status to **Enrolled (CoE Issued)** ({msg})")
             st.rerun()
+
     with act3:
         if st.button("🚫 Mark as Discontinued", use_container_width=True, key=f"disc_{selected_idx}"):
             s_name = clean_val(row["full_name"]) or "Student"
