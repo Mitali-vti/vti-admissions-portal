@@ -23,7 +23,6 @@ st.set_page_config(
     layout="wide",
 )
 
-
 def check_password() -> bool:
     if st.session_state.get("staff_authenticated"):
         return True
@@ -37,7 +36,6 @@ def check_password() -> bool:
         else:
             st.error("Incorrect password.")
     return False
-
 
 if not check_password():
     st.stop()
@@ -67,16 +65,15 @@ STATUS_OPTIONS = [
 ]
 
 COLUMNS = [
-    "student_id", "application_status", "full_name", "date_of_birth",
-    "nationality", "passport_number", "usi", "email", "phone_number",
-    "australian_street_address", "australian_suburb_city", "australian_state",
-    "australian_postcode", "australian_phone", "emergency_contact_name",
-    "emergency_contact_relationship", "emergency_contact_phone", "course_applied",
-    "intake_date", "campus_location", "previous_qualification",
-    "english_test_type", "english_test_score", "visa_subclass",
-    "visa_expiry_date", "last_updated",
+    "student_id", "application_status", "first_name", "middle_name", "surname",
+    "full_name", "date_of_birth", "nationality", "passport_number", "usi",
+    "email", "phone_number", "australian_street_address", "australian_suburb_city",
+    "australian_state", "australian_postcode", "australian_phone",
+    "emergency_contact_name", "emergency_contact_relationship",
+    "emergency_contact_phone", "course_applied", "intake_date",
+    "campus_location", "previous_qualification", "english_test_type",
+    "english_test_score", "visa_subclass", "visa_expiry_date", "last_updated",
 ]
-
 
 @st.cache_resource
 def get_dbx() -> dropbox.Dropbox:
@@ -89,7 +86,6 @@ def get_dbx() -> dropbox.Dropbox:
     root_ns = account.root_info.root_namespace_id
     return raw_dbx.with_path_root(PathRoot.root(root_ns))
 
-
 @st.cache_resource
 def get_gemini_client() -> genai.Client:
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
@@ -98,6 +94,18 @@ def sanitize_name(name: str) -> str:
     cleaned = re.sub(r"\s+", "_", cleaned)
     return cleaned or "Unknown"
 
+def split_full_name(full_name: str) -> tuple[str, str, str]:
+    parts = [p for p in str(full_name or "").strip().split() if p]
+    if len(parts) == 0:
+        return "", "", ""
+    if len(parts) == 1:
+        return parts[0], "", ""
+    if len(parts) == 2:
+        return parts[0], "", parts[1]
+    return parts[0], " ".join(parts[1:-1]), parts[-1]
+
+def join_name_parts(first: str, middle: str, surname: str) -> str:
+    return " ".join(p.strip() for p in [first, middle, surname] if p and p.strip())
 
 def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
     try:
@@ -108,7 +116,6 @@ def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
         except dropbox.exceptions.ApiError:
             pass
 
-
 def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
     res = dbx.files_list_folder(path, recursive=recursive)
     entries = list(res.entries)
@@ -117,7 +124,6 @@ def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
         entries.extend(res.entries)
     return entries
 
-
 def clean_val(val) -> str:
     if val is None:
         return ""
@@ -125,7 +131,6 @@ def clean_val(val) -> str:
     if s.lower() in {"n/a", "na", "none", "null", "nan", "unknown", ""}:
         return ""
     return s
-
 
 def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -> str | None:
     sid = clean_val(student_id).upper()
@@ -150,7 +155,6 @@ def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -
                     return f.path_display
     return None
 
-
 def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
     year_match = re.search(r"20(\d{2})", str(intake_date))
     yy = year_match.group(1) if year_match else "26"
@@ -165,7 +169,6 @@ def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
 
     next_num = (max(existing_nums) + 1) if existing_nums else 100
     return f"{prefix}{next_num}"
-
 
 def send_admissions_email(to_email: str, subject: str, body_text: str) -> tuple[bool, str]:
     if not clean_val(to_email) or "@" not in str(to_email):
@@ -215,14 +218,26 @@ def load_master_df() -> pd.DataFrame:
         else:
             clean_df[col] = ""
 
-    non_empty_mask = clean_df[["student_id", "full_name", "email", "passport_number", "usi"]].apply(
+    for idx, r in clean_df.iterrows():
+        fn = clean_val(r.get("full_name"))
+        f_first = clean_val(r.get("first_name"))
+        f_mid = clean_val(r.get("middle_name"))
+        f_sur = clean_val(r.get("surname"))
+        if fn and not f_first and not f_sur:
+            p1, p2, p3 = split_full_name(fn)
+            clean_df.at[idx, "first_name"] = p1
+            clean_df.at[idx, "middle_name"] = p2
+            clean_df.at[idx, "surname"] = p3
+        elif (f_first or f_sur) and not fn:
+            clean_df.at[idx, "full_name"] = join_name_parts(f_first, f_mid, f_sur)
+
+    non_empty_mask = clean_df[["student_id", "full_name", "first_name", "email", "passport_number", "usi"]].apply(
         lambda r: any(str(v).strip() != "" for v in r), axis=1
     )
     if non_empty_mask.any():
         clean_df = clean_df[non_empty_mask].reset_index(drop=True)
 
     return clean_df[COLUMNS]
-
 
 def save_master_df(df: pd.DataFrame):
     dbx = get_dbx()
@@ -237,7 +252,6 @@ def save_master_df(df: pd.DataFrame):
     buf.seek(0)
     dbx.files_upload(buf.read(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
 
-
 def upsert_student_record(
     doc: DocumentData,
     override_fields: dict | None = None,
@@ -250,6 +264,17 @@ def upsert_student_record(
         for k, v in override_fields.items():
             if clean_val(v):
                 record[k] = clean_val(v)
+
+    fn = clean_val(record.get("full_name"))
+    if fn and not clean_val(record.get("first_name")):
+        p1, p2, p3 = split_full_name(fn)
+        record["first_name"], record["middle_name"], record["surname"] = p1, p2, p3
+    elif clean_val(record.get("first_name")) or clean_val(record.get("surname")):
+        record["full_name"] = join_name_parts(
+            record.get("first_name", ""),
+            record.get("middle_name", ""),
+            record.get("surname", ""),
+        )
 
     sid = clean_val(record.get("student_id")).upper()
     usi = clean_val(record.get("usi")).upper()
@@ -309,7 +334,6 @@ def get_mime_type(filename: str) -> str:
         ".webp": "image/webp",
     }.get(ext, "application/octet-stream")
 
-
 def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     client = get_gemini_client()
     prompt = (
@@ -332,7 +356,6 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     )
     return DocumentData.model_validate_json(response.text)
 
-
 def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> DocumentData:
     for attempt in range(retries):
         try:
@@ -344,7 +367,6 @@ def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> Do
             else:
                 raise e
     return extract_legacy_file(file_bytes, filename)
-
 
 def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
     incomplete_sids = set()
@@ -359,7 +381,6 @@ def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
             if name:
                 incomplete_names.add(name)
     return incomplete_sids, incomplete_names
-
 
 def run_silent_bulk_import(
     source_root: str,
@@ -551,7 +572,7 @@ if sel_campuses:
 if sel_statuses:
     filtered_df = filtered_df[filtered_df["application_status"].isin(sel_statuses)]
 
-display_df = filtered_df.copy()
+display_df = filtered_df.drop(columns=["full_name"]).copy()
 display_df.columns = [c.replace("_", " ").title() for c in display_df.columns]
 st.dataframe(display_df, use_container_width=True, hide_index=True)
 
@@ -597,7 +618,9 @@ else:
         c1, c2, c3 = st.columns(3)
         with c1:
             ed_sid = st.text_input("Student ID", value=row["student_id"])
-            ed_name = st.text_input("Full Name", value=row["full_name"])
+            ed_first = st.text_input("First Name", value=row["first_name"])
+            ed_mid = st.text_input("Middle Name", value=row["middle_name"])
+            ed_sur = st.text_input("Surname", value=row["surname"])
             ed_dob = st.text_input("Date of Birth", value=row["date_of_birth"])
             ed_nat = st.text_input("Nationality", value=row["nationality"])
             ed_pass = st.text_input("Passport Number", value=row["passport_number"])
@@ -626,8 +649,10 @@ else:
             ed_visa_exp = st.text_input("Visa Expiry Date", value=row["visa_expiry_date"])
 
         if st.form_submit_button("💾 Save Changes to Master Register"):
+            combined_name = join_name_parts(ed_first, ed_mid, ed_sur)
             updates = {
-                "student_id": ed_sid, "full_name": ed_name, "date_of_birth": ed_dob,
+                "student_id": ed_sid, "first_name": ed_first, "middle_name": ed_mid,
+                "surname": ed_sur, "full_name": combined_name, "date_of_birth": ed_dob,
                 "nationality": ed_nat, "passport_number": ed_pass, "usi": ed_usi,
                 "email": ed_email, "phone_number": ed_phone,
                 "australian_street_address": ed_street, "australian_suburb_city": ed_suburb,
