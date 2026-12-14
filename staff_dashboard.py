@@ -625,14 +625,25 @@ def is_within_last_7_days(ts_str: str) -> bool:
             continue
     return False
 
-recent_df = df[df["created_at"].apply(is_within_last_7_days)].copy()
+is_legacy_cohort = df["student_id"].str.upper().str.match(r"^VTI26M1([0-6]\d|7[0-2])$")
+recent_mask = df["created_at"].apply(is_within_last_7_days) | (
+    (~is_legacy_cohort) & df["last_updated"].apply(is_within_last_7_days)
+)
+recent_df = df[recent_mask].copy()
 
 m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Total Students", len(df))
+m1.metric("Total College Students", len(df))
 m2.metric("🆕 New (Last 7 Days)", len(recent_df))
 m3.metric("Enrolled (CoE Issued)", int((df["application_status"] == "Enrolled (CoE Issued)").sum()))
-m4.metric("Pending / Incomplete", int(df["application_status"].isin(["Pending Review", "Documents Incomplete", "New Application / Docs Received"]).sum()))
+m4.metric("Pending / Incomplete", int(df["application_status"].isin(["Pending Review", "Documents Incomplete", "New Application / Docs Received", "Signed Offer & $1,500 Deposit Received"]).sum()))
 m5.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
+
+active_courses = df[df["course_applied"].apply(lambda x: bool(clean_val(x)))]["course_applied"].value_counts()
+if not active_courses.empty:
+    with st.expander("📊 Students Enrolled per Course", expanded=False):
+        c_cols = st.columns(min(len(active_courses), 4))
+        for idx, (c_name, c_count) in enumerate(active_courses.items()):
+            c_cols[idx % len(c_cols)].metric(c_name, int(c_count))
 
 st.divider()
 st.subheader("🆕 New Portal Enrolments & Applications (Last 7 Days)")
@@ -773,7 +784,7 @@ else:
             st.rerun()
     st.markdown("#### 🎓 Admissions Workflow Actions")
     dbx = get_dbx()
-    act1, act2, act3 = st.columns(3)
+    act1, act2, act3, act4 = st.columns(4)
 
     with act1:
         if st.button("✉️ Send Offer Letter", use_container_width=True, key=f"offer_{selected_idx}"):
@@ -858,6 +869,24 @@ else:
 
             save_master_df(df)
             st.warning(f"Status updated to **Discontinued** & moved folder to `{disc_target}`.")
+            st.rerun()
+
+    with act4:
+        confirm_del = st.checkbox("Confirm delete", key=f"chk_del_{selected_idx}")
+        if st.button("🗑️ Delete Student", use_container_width=True, key=f"del_{selected_idx}", disabled=not confirm_del):
+            s_name = clean_val(row["full_name"]) or "Student"
+            curr_sid = clean_val(row["student_id"]).upper()
+
+            existing_folder = find_student_folder(dbx, curr_sid, s_name)
+            if existing_folder and existing_folder.startswith(BASE_DIR):
+                try:
+                    dbx.files_delete_v2(existing_folder)
+                except dropbox.exceptions.ApiError:
+                    pass
+
+            df = df.drop(index=selected_idx).reset_index(drop=True)
+            save_master_df(df)
+            st.success(f"🗑️ Deleted **{s_name}** from the master register and Dropbox.")
             st.rerun()
 
     st.markdown("#### 📁 Uploaded Documents in Dropbox")
