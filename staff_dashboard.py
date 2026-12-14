@@ -88,7 +88,8 @@ COLUMNS = [
     "emergency_contact_name", "emergency_contact_relationship",
     "emergency_contact_phone", "course_applied", "intake_date",
     "campus_location", "previous_qualification", "english_test_type",
-    "english_test_score", "visa_subclass", "visa_expiry_date", "last_updated",
+    "english_test_score", "visa_subclass", "visa_expiry_date",
+    "created_at", "last_updated",
 ]
 
 @st.cache_resource
@@ -316,6 +317,8 @@ def upsert_student_record(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     if match_idx is not None:
         for col in COLUMNS:
+            if col == "created_at":
+                continue
             if col == "last_updated":
                 df.at[match_idx, col] = now_str
                 continue
@@ -336,6 +339,7 @@ def upsert_student_record(
         new_row["student_id"] = sid
         new_row["full_name"] = full_name
         new_row["application_status"] = force_status or "Pending Review"
+        new_row["created_at"] = ""
         new_row["last_updated"] = now_str
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
@@ -441,7 +445,7 @@ def run_silent_bulk_import(
     source_root: str,
     default_campus: str,
     batch_limit: int = 25,
-    import_mode: str = "Only brand-new folders not yet in Excel",
+    import_mode: str = "Only incomplete rows (missing Passport/USI/Email/Course)",
     student_filter: str = "",
 ):
     dbx = get_dbx()
@@ -579,7 +583,7 @@ with top_bar2:
 
 with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
     st.caption(
-        "Creates <Course (Year)>/<Term or Discontinued>/<Student> folders inside VTI-New-Student, extracts details with Gemini 2.5 Flash, "
+        "Creates <Course (Year)>/<Term or Discontinued>/<Student> folders inside VTI-New-Student, extracts details with Gemini, "
         "and merges them into the master register. Zero emails are sent."
     )
     col_b1, col_b2 = st.columns(2)
@@ -592,8 +596,8 @@ with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"
     import_mode_choice = st.selectbox(
         "Batch Selection Mode (ignored when Filter box is filled)",
         [
-            "Only brand-new folders not yet in Excel",
             "Only incomplete rows (missing Passport/USI/Email/Course)",
+            "Only brand-new folders not yet in Excel",
             "Force re-extract all folders",
         ],
     )
@@ -621,7 +625,7 @@ def is_within_last_7_days(ts_str: str) -> bool:
             continue
     return False
 
-recent_df = df[df["last_updated"].apply(is_within_last_7_days)].copy()
+recent_df = df[df["created_at"].apply(is_within_last_7_days)].copy()
 
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("Total Students", len(df))
@@ -631,9 +635,9 @@ m4.metric("Pending / Incomplete", int(df["application_status"].isin(["Pending Re
 m5.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
 
 st.divider()
-st.subheader("🆕 New Enrolments & Applications (Last 7 Days)")
+st.subheader("🆕 New Portal Enrolments & Applications (Last 7 Days)")
 if recent_df.empty:
-    st.info("No new enrolments recorded in the last 7 days.")
+    st.info("No brand-new portal applications submitted in the last 7 days.")
 else:
     recent_display = recent_df.drop(columns=["full_name"]).copy()
     recent_display.columns = [c.replace("_", " ").title() for c in recent_display.columns]
