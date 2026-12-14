@@ -48,10 +48,25 @@ LEGACY_DIRS = [
     "/VTI 2026/Student Details/Discontinue",
 ]
 
+COURSE_OPTIONS = [
+    "BSB40120 - Certificate IV in Business",
+    "BSB50120 - Diploma of Business",
+    "BSB60120 - Advanced Diploma of Business",
+    "BSB80120 - Graduate Diploma of Management (Learning)",
+    "SIT30821 - Certificate III in Commercial Cookery",
+    "SIT40521 - Certificate IV in Kitchen Management",
+    "SIT50422 - Diploma of Hospitality Management",
+    "CHC33021 - Certificate III in Individual Support",
+    "CHC52021 - Diploma of Community Services",
+    "Other / Dual Package",
+]
+
 CAMPUS_OPTIONS = [
-    "Melbourne CBD Campus",
-    "Dandenong Campus",
-    "Craigieburn Campus",
+    "Melbourne",
+    "East Coast",
+    "Sydney",
+    "Adelaide",
+    "Brisbane",
     "Online / Blended",
 ]
 
@@ -605,12 +620,15 @@ st.divider()
 st.subheader("🔍 Cohort Filters & Export")
 f1, f2, f3, f4 = st.columns(4)
 
+all_course_choices = sorted(set(COURSE_OPTIONS + [c for c in df["course_applied"].unique() if clean_val(c)]))
+all_campus_choices = sorted(set(CAMPUS_OPTIONS + [c for c in df["campus_location"].unique() if clean_val(c)]))
+
 with f1:
-    sel_courses = st.multiselect("Course", sorted([c for c in df["course_applied"].unique() if clean_val(c)]))
+    sel_courses = st.multiselect("Course", all_course_choices)
 with f2:
     sel_intakes = st.multiselect("Intake Year / Term", sorted([i for i in df["intake_date"].unique() if clean_val(i)]))
 with f3:
-    sel_campuses = st.multiselect("Campus / Location", sorted([c for c in df["campus_location"].unique() if clean_val(c)]))
+    sel_campuses = st.multiselect("Campus / Location", all_campus_choices)
 with f4:
     sel_statuses = st.multiselect("Application Status", sorted([s for s in df["application_status"].unique() if clean_val(s)]))
 
@@ -788,7 +806,6 @@ else:
             ok, msg = send_admissions_email(s_email, subj, body)
             st.success(f"✅ Assigned **{new_sid}** & set status to **Enrolled (CoE Issued)** ({msg})")
             st.rerun()
-
     with act3:
         if st.button("🚫 Mark as Discontinued", use_container_width=True, key=f"disc_{selected_idx}"):
             s_name = clean_val(row["full_name"]) or "Student"
