@@ -133,6 +133,7 @@ def process_and_archive(
     dropbox_dest = f"{PROCESSED_DIR}/{folder_name}/{clean_prefix}_{timestamp}{ext}"
     upload_bytes(uploaded_file.getvalue(), dropbox_dest)
     return resolved_sid, folder_name
+
 st.title("🎓 Vocational Training Institute (VTI)")
 st.caption("RTO 41111 | CRICOS 03487C — International Student Admissions Portal")
 
@@ -149,17 +150,27 @@ st.divider()
 if student_type == "New Student Application":
     st.subheader("New Student Application Packet")
     with st.form("new_student_form", clear_on_submit=True):
+        name_c1, name_c2, name_c3 = st.columns(3)
+        with name_c1:
+            first_name = st.text_input("First Name (Given Name) *")
+        with name_c2:
+            middle_name = st.text_input("Middle Name (Optional)")
+        with name_c3:
+            surname = st.text_input("Surname (Family Name) *")
+
         col1, col2 = st.columns(2)
         with col1:
-            full_name = st.text_input("Full Legal Name (as per Passport) *")
             email = st.text_input("Email Address *")
             course_choice = st.selectbox("Course Selection *", COURSE_OPTIONS)
         with col2:
             passport_no = st.text_input("Passport Number *")
             phone = st.text_input("Mobile Phone Number *")
-            intake_choice = st.selectbox("Preferred Intake Year / Term *", INTAKE_OPTIONS)
 
-        campus_choice = st.selectbox("Preferred Campus / Location *", CAMPUS_OPTIONS)
+        col3, col4 = st.columns(2)
+        with col3:
+            intake_choice = st.selectbox("Preferred Intake Year / Term *", INTAKE_OPTIONS)
+        with col4:
+            campus_choice = st.selectbox("Preferred Campus / Location *", CAMPUS_OPTIONS)
 
         st.markdown("#### Upload Application Documents (PDF, JPG, PNG)")
         app_form = st.file_uploader(
@@ -187,11 +198,14 @@ if student_type == "New Student Application":
         submitted = st.form_submit_button("Submit Application Packet", type="primary")
 
         if submitted:
-            if not full_name.strip() or not email.strip() or not passport_no.strip() or not app_form:
-                st.error("Please fill in Full Legal Name, Email, Passport Number, and upload the Application Form.")
+            if not first_name.strip() or not surname.strip() or not email.strip() or not passport_no.strip() or not app_form:
+                st.error("Please fill in First Name, Surname, Email, Passport Number, and upload the Application Form.")
             else:
+                name_parts = [first_name.strip(), middle_name.strip(), surname.strip()]
+                combined_full_name = " ".join(part for part in name_parts if part)
+
                 overrides = {
-                    "full_name": full_name.strip(),
+                    "full_name": combined_full_name,
                     "email": email.strip(),
                     "passport_number": passport_no.strip().upper(),
                     "phone_number": phone.strip(),
@@ -215,8 +229,9 @@ if student_type == "New Student Application":
                         assigned_sid, _ = process_and_archive(f_obj, label, overrides)
 
                 st.success(
-                    f"✅ Thank you, **{full_name.strip()}**! Assigned Student ID: **{assigned_sid}**. Submitted {len(uploads)} document(s) to VTI Admissions."
+                    f"✅ Thank you, **{combined_full_name}**! Assigned Student ID: **{assigned_sid}**. Submitted {len(uploads)} document(s) to VTI Admissions."
                 )
+
 else:
     st.subheader("Existing Student Document & Payment Upload")
     lookup_query = st.text_input("Enter your Email Address, Passport Number, USI, or VTI Student ID:")
@@ -286,3 +301,4 @@ else:
                                     force_status=new_status,
                                 )
                         st.success("✅ Documents uploaded and merged into your VTI record!")
+
