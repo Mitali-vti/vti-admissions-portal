@@ -56,7 +56,7 @@ CAMPUS_OPTIONS = [
     "Online / Blended",
 ]
 
-MODELS = ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.8-flash"]
+MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
 
 
 def get_gemini_client():
@@ -195,7 +195,7 @@ if student_type == "New Student Application":
                     "email": email.strip(),
                     "passport_number": passport_no.strip().upper(),
                     "phone_number": phone.strip(),
-                    "course_or_program": course_choice,
+                    "course_applied": course_choice,
                     "intake_date": intake_choice,
                     "campus_location": campus_choice,
                 }
@@ -217,7 +217,6 @@ if student_type == "New Student Application":
                 st.success(
                     f"✅ Thank you, **{full_name.strip()}**! Assigned Student ID: **{assigned_sid}**. Submitted {len(uploads)} document(s) to VTI Admissions."
                 )
-
 else:
     st.subheader("Existing Student Document & Payment Upload")
     lookup_query = st.text_input("Enter your Email Address, Passport Number, USI, or VTI Student ID:")
