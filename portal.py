@@ -59,7 +59,7 @@ CAMPUS_OPTIONS = [
     "Online / Blended",
 ]
 
-MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 def get_gemini_client():
     api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
