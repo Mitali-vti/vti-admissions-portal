@@ -19,7 +19,8 @@ COLUMNS = [
     "emergency_contact_name", "emergency_contact_relationship",
     "emergency_contact_phone", "course_applied", "intake_date",
     "campus_location", "previous_qualification", "english_test_type",
-    "english_test_score", "visa_subclass", "visa_expiry_date", "last_updated",
+    "english_test_score", "visa_subclass", "visa_expiry_date",
+    "created_at", "last_updated",
 ]
 
 @st.cache_resource
@@ -204,6 +205,8 @@ def upsert_student_record(
 
     if match_idx is not None:
         for col in COLUMNS:
+            if col == "created_at":
+                continue
             if col == "last_updated":
                 df.at[match_idx, col] = now_str
                 continue
@@ -226,6 +229,7 @@ def upsert_student_record(
         new_row["student_id"] = sid
         new_row["full_name"] = full_name
         new_row["application_status"] = force_status or "Pending Review"
+        new_row["created_at"] = now_str
         new_row["last_updated"] = now_str
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
         resolved_sid = sid
