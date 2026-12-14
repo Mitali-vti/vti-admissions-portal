@@ -42,7 +42,7 @@ if not check_password():
 
 BASE_DIR = "/VTI 2026/VTI-New-Student"
 EXCEL_PATH = f"{BASE_DIR}/extracted_data.xlsx"
-PROCESSED_DIR = f"{BASE_DIR}/processed_docs"
+PROCESSED_DIR = BASE_DIR
 LEGACY_DIRS = [
     "/VTI 2026/Student Details",
     "/VTI 2026/Student Details/Discontinue",
@@ -59,6 +59,7 @@ STATUS_OPTIONS = [
     "Pending Review",
     "Documents Incomplete",
     "Offer Letter Sent",
+    "Signed Offer & $1,500 Deposit Received",
     "Enrolled (CoE Issued)",
     "Discontinued",
     "Rejected",
@@ -137,9 +138,9 @@ def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -
     name_clean = clean_val(full_name).lower()
     name_snake = sanitize_name(full_name).lower() if name_clean else ""
 
-    for root in [PROCESSED_DIR] + LEGACY_DIRS:
+    for root, is_rec in [(BASE_DIR, True)] + [(d, False) for d in LEGACY_DIRS]:
         try:
-            entries = list_all_entries(dbx, root, recursive=False)
+            entries = list_all_entries(dbx, root, recursive=is_rec)
         except dropbox.exceptions.ApiError:
             continue
 
@@ -324,6 +325,46 @@ def upsert_student_record(
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
     save_master_df(df)
+def sanitize_folder_label(label: str, fallback: str = "General") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]', "-", str(label or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or fallback
+
+def build_course_year_folder(
+    intake_date: str,
+    course_applied: str,
+    sid: str,
+    full_name: str,
+    status_tag: str = "Enrolled (CoE Issued)",
+) -> str:
+    year_m = re.search(r"(20\d{2})", str(intake_date or ""))
+    year_str = year_m.group(1) if year_m else "2026"
+    course_clean = sanitize_folder_label(course_applied, fallback="General Course")
+    course_folder = f"{course_clean} ({year_str})" if f"({year_str})" not in course_clean else course_clean
+
+    if status_tag == "Discontinued":
+        sub_folder = "Discontinued"
+    else:
+        sub_folder = sanitize_folder_label(intake_date, fallback=year_str)
+
+    s_clean = sanitize_name(full_name)
+    sid_clean = clean_val(sid).upper()
+    student_folder = f"{sid_clean}_{s_clean}" if sid_clean else s_clean
+    return f"{BASE_DIR}/{course_folder}/{sub_folder}/{student_folder}"
+
+def ensure_nested_folder(dbx: dropbox.Dropbox, full_path: str):
+    parts = [p for p in full_path.strip("/").split("/") if p]
+    curr = ""
+    for part in parts:
+        curr = f"{curr}/{part}"
+        try:
+            dbx.files_get_metadata(curr)
+        except dropbox.exceptions.ApiError:
+            try:
+                dbx.files_create_folder_v2(curr)
+            except dropbox.exceptions.ApiError:
+                pass
+
 def get_mime_type(filename: str) -> str:
     ext = Path(filename).suffix.lower()
     return {
@@ -390,7 +431,7 @@ def run_silent_bulk_import(
     student_filter: str = "",
 ):
     dbx = get_dbx()
-    ensure_folder(dbx, PROCESSED_DIR)
+    ensure_nested_folder(dbx, BASE_DIR)
     try:
         top_entries = list_all_entries(dbx, source_root, recursive=False)
     except dropbox.exceptions.ApiError as e:
@@ -444,10 +485,6 @@ def run_silent_bulk_import(
             if import_mode.startswith("Only brand-new") and is_known:
                 continue
 
-        folder_prefix = f"{sid}_{sanitize_name(parsed_name)}" if sid else sanitize_name(parsed_name)
-        dest_folder = f"{PROCESSED_DIR}/{folder_prefix}"
-        ensure_folder(dbx, dest_folder)
-
         all_files = [
             f for f in list_all_entries(dbx, folder_path, recursive=True)
             if isinstance(f, dropbox.files.FileMetadata)
@@ -459,23 +496,27 @@ def run_silent_bulk_import(
         )
 
         extracted_any = False
+        downloaded_files = []
+        detected_course = ""
+        detected_intake = "2026"
+
         for f_meta in all_files:
             try:
                 _, file_res = dbx.files_download(f_meta.path_display)
                 file_bytes = file_res.content
-                dbx.files_upload(
-                    file_bytes,
-                    f"{dest_folder}/{f_meta.name}",
-                    mode=dropbox.files.WriteMode.overwrite,
-                )
+                downloaded_files.append((f_meta.name, file_bytes))
                 if Path(f_meta.name).suffix.lower() in supported_exts:
                     doc_data = extract_with_retry(file_bytes, f_meta.name)
+                    if clean_val(doc_data.course_applied):
+                        detected_course = clean_val(doc_data.course_applied)
+                    if clean_val(doc_data.intake_date):
+                        detected_intake = clean_val(doc_data.intake_date)
                     upsert_student_record(
                         doc_data,
                         override_fields={
                             "student_id": sid,
                             "full_name": parsed_name,
-                            "intake_date": "2026",
+                            "intake_date": detected_intake,
                             "campus_location": default_campus,
                         },
                         force_status=status_tag,
@@ -489,15 +530,26 @@ def run_silent_bulk_import(
                 document_type="Legacy Folder Import",
                 student_id=sid,
                 full_name=parsed_name,
-                intake_date="2026",
+                intake_date=detected_intake,
                 campus_location=default_campus,
             )
             upsert_student_record(fallback_doc, force_status=status_tag)
 
+        dest_folder = build_course_year_folder(detected_intake, detected_course, sid, parsed_name, status_tag)
+        course_root_dir = "/".join(dest_folder.split("/")[:4])
+        ensure_nested_folder(dbx, dest_folder)
+        ensure_nested_folder(dbx, f"{course_root_dir}/Discontinued")
+
+        for fname, fbytes in downloaded_files:
+            try:
+                dbx.files_upload(fbytes, f"{dest_folder}/{fname}", mode=dropbox.files.WriteMode.overwrite)
+            except Exception as e:
+                errors_log.append(f"Upload {fname}: {e}")
+
         progress.progress(min(processed_folders / total_target, 1.0))
 
     status_box.empty()
-    st.success(f"✅ Batch complete: synced {processed_folders} student folder(s) (0 emails sent).")
+    st.success(f"✅ Batch complete: synced & organized {processed_folders} student folder(s) by Course (Year)!")
     if errors_log:
         with st.expander(f"⚠️ {len(errors_log)} file(s) had errors — click to view"):
             for err in errors_log:
@@ -513,7 +565,7 @@ with top_bar2:
 
 with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
     st.caption(
-        "Copies existing Dropbox folders into processed_docs, extracts student details with automatic 503/429 retry, "
+        "Creates <Course (Year)>/<Term or Discontinued>/<Student> folders inside VTI-New-Student, extracts details with Gemini 2.5 Flash, "
         "and merges them into the master register. Zero emails are sent."
     )
     col_b1, col_b2 = st.columns(2)
@@ -706,6 +758,7 @@ else:
             s_name = clean_val(row["full_name"]) or "Student"
             s_email = clean_val(row["email"])
             s_intake = clean_val(row["intake_date"]) or "2026"
+            s_course = clean_val(row["course_applied"]) or "General Course"
             curr_sid = clean_val(row["student_id"]).upper()
 
             new_sid = curr_sid if curr_sid.startswith("VTI") else generate_next_student_id(df, s_intake)
@@ -714,8 +767,9 @@ else:
             df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
 
             existing_folder = find_student_folder(dbx, curr_sid, s_name)
-            target_folder = f"{PROCESSED_DIR}/{new_sid}_{sanitize_name(s_name)}"
-            if existing_folder and existing_folder.startswith(PROCESSED_DIR) and existing_folder != target_folder:
+            target_folder = build_course_year_folder(s_intake, s_course, new_sid, s_name, "Enrolled (CoE Issued)")
+            ensure_nested_folder(dbx, "/".join(target_folder.split("/")[:-1]))
+            if existing_folder and existing_folder.startswith(BASE_DIR) and existing_folder != target_folder:
                 try:
                     dbx.files_move_v2(existing_folder, target_folder)
                 except dropbox.exceptions.ApiError:
@@ -737,10 +791,25 @@ else:
 
     with act3:
         if st.button("🚫 Mark as Discontinued", use_container_width=True, key=f"disc_{selected_idx}"):
+            s_name = clean_val(row["full_name"]) or "Student"
+            s_intake = clean_val(row["intake_date"]) or "2026"
+            s_course = clean_val(row["course_applied"]) or "General Course"
+            curr_sid = clean_val(row["student_id"]).upper()
+
             df.at[selected_idx, "application_status"] = "Discontinued"
             df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            existing_folder = find_student_folder(dbx, curr_sid, s_name)
+            disc_target = build_course_year_folder(s_intake, s_course, curr_sid, s_name, "Discontinued")
+            ensure_nested_folder(dbx, "/".join(disc_target.split("/")[:-1]))
+            if existing_folder and existing_folder.startswith(BASE_DIR) and existing_folder != disc_target:
+                try:
+                    dbx.files_move_v2(existing_folder, disc_target)
+                except dropbox.exceptions.ApiError:
+                    pass
+
             save_master_df(df)
-            st.warning("Status updated to **Discontinued**.")
+            st.warning(f"Status updated to **Discontinued** & moved folder to `{disc_target}`.")
             st.rerun()
 
     st.markdown("#### 📁 Uploaded Documents in Dropbox")
@@ -748,7 +817,7 @@ else:
 
     if not matched_folder:
         st.info(
-            f"No folder found yet in `processed_docs` or `Student Details` for "
+            f"No folder found yet in `VTI-New-Student` or `Student Details` for "
             f"**{row['student_id'] or 'No ID'} — {row['full_name']}**."
         )
     else:
