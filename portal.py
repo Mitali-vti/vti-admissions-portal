@@ -6,7 +6,10 @@ from google.genai import types
 import streamlit as st
 from dropbox_utils import (
     PROCESSED_DIR,
+    build_student_archive_dir,
+    ensure_folder_path,
     get_all_students,
+    get_dbx,
     is_valid_value,
     normalize_email,
     normalize_id,
@@ -58,11 +61,9 @@ CAMPUS_OPTIONS = [
 
 MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
 
-
 def get_gemini_client():
     api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
     return genai.Client(api_key=api_key) if api_key else genai.Client()
-
 
 def extract_from_uploaded_file(uploaded_file, doc_label: str) -> DocumentData:
     client = get_gemini_client()
@@ -109,7 +110,6 @@ def extract_from_uploaded_file(uploaded_file, doc_label: str) -> DocumentData:
         confidence_notes="Manual form fallback used",
     )
 
-
 def process_and_archive(
     uploaded_file,
     doc_label: str,
@@ -122,18 +122,21 @@ def process_and_archive(
         override_fields=override_fields,
         force_status=force_status,
     )
-    folder_name = sanitize_name(
-        override_fields.get("full_name")
-        if is_valid_value(override_fields.get("full_name"))
-        else resolved_name
+    target_dir = build_student_archive_dir(
+        intake_date=override_fields.get("intake_date") or record.intake_date or "",
+        course_applied=override_fields.get("course_applied") or record.course_applied or "",
+        student_name=resolved_name,
+        student_id="" if resolved_sid == "Pending CoE" else resolved_sid,
     )
+    course_root_dir = "/".join(target_dir.split("/")[:4])
+    ensure_folder_path(get_dbx(), f"{course_root_dir}/Discontinued")
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     ext = Path(uploaded_file.name).suffix.lower() or ".pdf"
     clean_prefix = sanitize_name(doc_label)
-    dropbox_dest = f"{PROCESSED_DIR}/{folder_name}/{clean_prefix}_{timestamp}{ext}"
+    dropbox_dest = f"{target_dir}/{clean_prefix}_{timestamp}{ext}"
     upload_bytes(uploaded_file.getvalue(), dropbox_dest)
-    return resolved_sid, folder_name
-
+    return resolved_sid, resolved_name
 st.title("🎓 Vocational Training Institute (VTI)")
 st.caption("RTO 41111 | CRICOS 03487C — International Student Admissions Portal")
 
@@ -205,6 +208,9 @@ if student_type == "New Student Application":
                 combined_full_name = " ".join(part for part in name_parts if part)
 
                 overrides = {
+                    "first_name": first_name.strip(),
+                    "middle_name": middle_name.strip(),
+                    "surname": surname.strip(),
                     "full_name": combined_full_name,
                     "email": email.strip(),
                     "passport_number": passport_no.strip().upper(),
@@ -231,7 +237,6 @@ if student_type == "New Student Application":
                 st.success(
                     f"✅ Thank you, **{combined_full_name}**! Assigned Student ID: **{assigned_sid}**. Submitted {len(uploads)} document(s) to VTI Admissions."
                 )
-
 else:
     st.subheader("Existing Student Document & Payment Upload")
     lookup_query = st.text_input("Enter your Email Address, Passport Number, USI, or VTI Student ID:")
@@ -291,6 +296,8 @@ else:
                             "full_name": matched.get("Full Name", ""),
                             "passport_number": matched.get("Passport Number", ""),
                             "email": matched.get("Email", ""),
+                            "course_applied": matched.get("Course Applied", ""),
+                            "intake_date": matched.get("Intake Date", ""),
                         }
                         with st.spinner("Uploading and updating your VTI record..."):
                             for idx, f_obj in enumerate(extra_files, start=1):
@@ -301,4 +308,3 @@ else:
                                     force_status=new_status,
                                 )
                         st.success("✅ Documents uploaded and merged into your VTI record!")
-
