@@ -1,328 +1,240 @@
-from datetime import datetime
 import io
-import os
 import re
-import dropbox
-from dropbox.common import PathRoot
-import openpyxl
-from openpyxl.styles import Font, PatternFill
-import streamlit as st
-from schema import DocumentData
+from datetime import datetime
 
-TEAM_ROOT_ID = "2575878067"
+import dropbox
+import pandas as pd
+import streamlit as st
+from dropbox.common import PathRoot
+
 BASE_DIR = "/VTI 2026/VTI-New-Student"
 EXCEL_PATH = f"{BASE_DIR}/extracted_data.xlsx"
-PROCESSED_DIR = f"{BASE_DIR}/processed_docs"
-LEGACY_STUDENT_DIR = "/VTI 2026/Student Details"
+PROCESSED_DIR = BASE_DIR
 
-HEADERS = [
-    "Student Id",
-    "Application Status",
-    "Full Name",
-    "Date Of Birth",
-    "Nationality",
-    "Passport Number",
-    "Usi",
-    "Email",
-    "Phone Number",
-    "Australian Street Address",
-    "Australian Suburb City",
-    "Australian State",
-    "Australian Postcode",
-    "Australian Phone",
-    "Emergency Contact Name",
-    "Emergency Contact Relationship",
-    "Emergency Contact Phone",
-    "Emergency Contact Email",
-    "Course Or Program",
-    "Intake Date",
-    "Campus Location",
-    "Application Date",
-    "Document Type",
-    "Confidence Notes",
-    "Last Updated",
+COLUMNS = [
+    "student_id", "application_status", "first_name", "middle_name", "surname",
+    "full_name", "date_of_birth", "nationality", "passport_number", "usi",
+    "email", "phone_number", "australian_street_address", "australian_suburb_city",
+    "australian_state", "australian_postcode", "australian_phone",
+    "emergency_contact_name", "emergency_contact_relationship",
+    "emergency_contact_phone", "course_applied", "intake_date",
+    "campus_location", "previous_qualification", "english_test_type",
+    "english_test_score", "visa_subclass", "visa_expiry_date", "last_updated",
 ]
 
-FIELD_TO_HEADER = {
-    "student_id": "Student Id",
-    "application_status": "Application Status",
-    "full_name": "Full Name",
-    "date_of_birth": "Date Of Birth",
-    "nationality": "Nationality",
-    "passport_number": "Passport Number",
-    "usi": "Usi",
-    "email": "Email",
-    "phone_number": "Phone Number",
-    "australian_street_address": "Australian Street Address",
-    "australian_suburb_city": "Australian Suburb City",
-    "australian_state": "Australian State",
-    "australian_postcode": "Australian Postcode",
-    "australian_phone": "Australian Phone",
-    "emergency_contact_name": "Emergency Contact Name",
-    "emergency_contact_relationship": "Emergency Contact Relationship",
-    "emergency_contact_phone": "Emergency Contact Phone",
-    "emergency_contact_email": "Emergency Contact Email",
-    "course_or_program": "Course Or Program",
-    "intake_date": "Intake Date",
-    "campus_location": "Campus Location",
-    "application_date": "Application Date",
-    "document_type": "Document Type",
-    "confidence_notes": "Confidence Notes",
-}
-
-
-def get_secret(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            return str(st.secrets[key])
-    except Exception:
-        pass
-    return os.getenv(key, default)
-
-
+@st.cache_resource
 def get_dbx() -> dropbox.Dropbox:
-    dbx = dropbox.Dropbox(
-        oauth2_refresh_token=get_secret("DROPBOX_REFRESH_TOKEN"),
-        app_key=get_secret("DROPBOX_APP_KEY"),
-        app_secret=get_secret("DROPBOX_APP_SECRET"),
+    raw_dbx = dropbox.Dropbox(
+        oauth2_refresh_token=st.secrets["DROPBOX_REFRESH_TOKEN"],
+        app_key=st.secrets["DROPBOX_APP_KEY"],
+        app_secret=st.secrets["DROPBOX_APP_SECRET"],
     )
-    return dbx.with_path_root(PathRoot.root(TEAM_ROOT_ID))
-
-
-def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
-    try:
-        dbx.files_get_metadata(folder_path)
-    except dropbox.exceptions.ApiError:
-        try:
-            dbx.files_create_folder_v2(folder_path)
-        except dropbox.exceptions.ApiError:
-            pass
-
-
-def upload_bytes(data: bytes, dropbox_path: str):
-    dbx = get_dbx()
-    parent = os.path.dirname(dropbox_path)
-    if parent and parent != "/":
-        ensure_folder(dbx, parent)
-    dbx.files_upload(data, dropbox_path, mode=dropbox.files.WriteMode.overwrite)
-
-
-def download_bytes(dropbox_path: str) -> bytes | None:
-    dbx = get_dbx()
-    try:
-        _, res = dbx.files_download(dropbox_path)
-        return res.content
-    except dropbox.exceptions.ApiError:
-        return None
-
-
-def list_student_files(student_folder_name: str) -> list[str]:
-    dbx = get_dbx()
-    folder_path = f"{PROCESSED_DIR}/{student_folder_name}"
-    try:
-        res = dbx.files_list_folder(folder_path)
-        return sorted(
-            e.name for e in res.entries if isinstance(e, dropbox.files.FileMetadata)
-        )
-    except dropbox.exceptions.ApiError:
-        return []
-
-
-def sanitize_name(text: str) -> str:
-    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", str(text or "").strip())
-    return re.sub(r"\s+", "_", cleaned) or "Unknown"
-
+    account = raw_dbx.users_get_current_account()
+    root_ns = account.root_info.root_namespace_id
+    return raw_dbx.with_path_root(PathRoot.root(root_ns))
 
 def is_valid_value(val) -> bool:
     if val is None:
         return False
-    s = str(val).strip().lower()
-    return s not in {"", "none", "null", "n/a", "na", "unknown", "unidentified_student"}
+    s = str(val).strip()
+    return s.lower() not in {"", "n/a", "na", "none", "null", "nan", "unknown"}
 
+def sanitize_name(name: str) -> str:
+    cleaned = re.sub(r"[^\w\s-]", "", str(name or "Unknown")).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return cleaned or "Unknown"
+
+def sanitize_folder_label(label: str, fallback: str = "General") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]', "-", str(label or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or fallback
+
+def normalize_id(val) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(val or "").upper())
 
 def normalize_email(val) -> str:
     return str(val or "").strip().lower()
 
+def split_full_name(full_name: str) -> tuple[str, str, str]:
+    parts = [p for p in str(full_name or "").strip().split() if p]
+    if len(parts) == 0:
+        return "", "", ""
+    if len(parts) == 1:
+        return parts[0], "", ""
+    if len(parts) == 2:
+        return parts[0], "", parts[1]
+    return parts[0], " ".join(parts[1:-1]), parts[-1]
 
-def normalize_id(val) -> str:
-    return re.sub(r"[^a-zA-Z0-9]", "", str(val or "")).upper()
-def _load_or_create_workbook(dbx: dropbox.Dropbox) -> openpyxl.Workbook:
-    ensure_folder(dbx, BASE_DIR)
-    old_rows = []
-    needs_rebuild = False
+def join_name_parts(first: str, middle: str, surname: str) -> str:
+    return " ".join(p.strip() for p in [first, middle, surname] if p and p.strip())
 
+def extract_intake_year(intake_date: str) -> str:
+    m = re.search(r"(20\d{2})", str(intake_date or ""))
+    return m.group(1) if m else str(datetime.now().year)
+
+def build_student_archive_dir(
+    intake_date: str,
+    course_applied: str,
+    student_name: str,
+    student_id: str = "",
+) -> str:
+    year_str = extract_intake_year(intake_date)
+    course_clean = sanitize_folder_label(course_applied, fallback="General Course")
+    course_folder = f"{course_clean} ({year_str})" if f"({year_str})" not in course_clean else course_clean
+    term_folder = sanitize_folder_label(intake_date, fallback=f"{year_str} - General Intake")
+    s_clean = sanitize_name(student_name)
+    sid_clean = normalize_id(student_id)
+    student_folder = f"{sid_clean}_{s_clean}" if sid_clean else s_clean
+    return f"{BASE_DIR}/{course_folder}/{term_folder}/{student_folder}"
+
+def ensure_folder_path(dbx: dropbox.Dropbox, full_path: str):
+    parts = [p for p in full_path.strip("/").split("/") if p]
+    curr = ""
+    for part in parts:
+        curr = f"{curr}/{part}"
+        try:
+            dbx.files_get_metadata(curr)
+        except dropbox.exceptions.ApiError:
+            try:
+                dbx.files_create_folder_v2(curr)
+            except dropbox.exceptions.ApiError:
+                pass
+
+def upload_bytes(data: bytes, dropbox_path: str):
+    dbx = get_dbx()
+    parent = "/".join(dropbox_path.split("/")[:-1])
+    if parent:
+        ensure_folder_path(dbx, parent)
+    dbx.files_upload(data, dropbox_path, mode=dropbox.files.WriteMode.overwrite)
+def load_master_df() -> pd.DataFrame:
+    dbx = get_dbx()
+    ensure_folder_path(dbx, BASE_DIR)
     try:
         _, res = dbx.files_download(EXCEL_PATH)
-        wb = openpyxl.load_workbook(io.BytesIO(res.content))
-        ws = wb.active
-        existing_headers = (
-            [str(cell.value or "").strip() for cell in ws[1]] if ws.max_row >= 1 else []
-        )
-        if existing_headers != HEADERS:
-            needs_rebuild = True
-            for r in range(2, ws.max_row + 1):
-                row_dict = {}
-                for c_idx, h in enumerate(existing_headers, start=1):
-                    if h:
-                        row_dict[h] = ws.cell(row=r, column=c_idx).value
-                doc_type = str(row_dict.get("Document Type") or "").strip().lower()
-                if any(row_dict.values()) and "implementation guide" not in doc_type:
-                    old_rows.append(row_dict)
+        df = pd.read_excel(io.BytesIO(res.content), dtype=str).fillna("")
     except dropbox.exceptions.ApiError:
-        needs_rebuild = True
+        return pd.DataFrame(columns=COLUMNS)
 
-    if needs_rebuild:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Admissions"
-        for c_idx, h in enumerate(HEADERS, start=1):
-            cell = ws.cell(row=1, column=c_idx, value=h)
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill(
-                start_color="1F4E78", end_color="1F4E78", fill_type="solid"
-            )
-        for r_idx, row_dict in enumerate(old_rows, start=2):
-            for c_idx, h in enumerate(HEADERS, start=1):
-                val = row_dict.get(h)
-                if val is not None and str(val).strip() != "":
-                    ws.cell(row=r_idx, column=c_idx, value=val)
-        _save_workbook(dbx, wb)
+    normalized_cols = {}
+    for c in df.columns:
+        snake = re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_")
+        normalized_cols[c] = snake
 
-    return wb
+    clean_df = pd.DataFrame(index=df.index)
+    for col in COLUMNS:
+        matching_orig = [orig for orig, snake in normalized_cols.items() if snake == col]
+        if matching_orig:
+            series = df[matching_orig[0]].astype(str).str.strip()
+            for extra_col in matching_orig[1:]:
+                extra_series = df[extra_col].astype(str).str.strip()
+                series = series.where(series != "", extra_series)
+            clean_df[col] = series
+        else:
+            clean_df[col] = ""
 
+    for idx, r in clean_df.iterrows():
+        fn = str(r.get("full_name", "")).strip()
+        f1 = str(r.get("first_name", "")).strip()
+        f2 = str(r.get("middle_name", "")).strip()
+        f3 = str(r.get("surname", "")).strip()
+        if fn and not f1 and not f3:
+            p1, p2, p3 = split_full_name(fn)
+            clean_df.at[idx, "first_name"] = p1
+            clean_df.at[idx, "middle_name"] = p2
+            clean_df.at[idx, "surname"] = p3
+        elif (f1 or f3) and not fn:
+            clean_df.at[idx, "full_name"] = join_name_parts(f1, f2, f3)
 
-def _save_workbook(dbx: dropbox.Dropbox, wb: openpyxl.Workbook):
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    dbx.files_upload(buf.getvalue(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
+    return clean_df[COLUMNS]
 
-
-def _generate_next_student_id(ws, col_idx: dict) -> str:
-    max_num = 172
-    sid_col = col_idx.get("Student Id", 1)
-    for r in range(2, ws.max_row + 1):
-        val = str(ws.cell(row=r, column=sid_col).value or "").strip().upper()
-        m = re.match(r"^VTI26M(\d+)$", val)
-        if m:
-            num = int(m.group(1))
-            if num > max_num:
-                max_num = num
-    return f"VTI26M{max_num + 1}"
-
-
+def get_all_students() -> list[dict]:
+    df = load_master_df()
+    records = []
+    for _, row in df.iterrows():
+        d = {col.replace("_", " ").title(): str(row[col]).strip() for col in COLUMNS}
+        records.append(d)
+    return records
 def upsert_student_record(
-    doc: DocumentData,
+    doc,
     override_fields: dict | None = None,
     force_status: str | None = None,
 ) -> tuple[str, str]:
     dbx = get_dbx()
-    wb = _load_or_create_workbook(dbx)
-    ws = wb.active
-    col_idx = {h: i + 1 for i, h in enumerate(HEADERS)}
+    df = load_master_df()
+    record = doc.model_dump() if hasattr(doc, "model_dump") else dict(doc)
 
-    merged = doc.model_dump()
     if override_fields:
         for k, v in override_fields.items():
             if is_valid_value(v):
-                merged[k] = v
+                record[k] = str(v).strip()
 
-    if force_status:
-        merged["application_status"] = force_status
-    elif not is_valid_value(merged.get("application_status")):
-        merged["application_status"] = "New Application / Docs Received"
+    fn = str(record.get("full_name", "")).strip()
+    if fn and not is_valid_value(record.get("first_name")):
+        p1, p2, p3 = split_full_name(fn)
+        record["first_name"], record["middle_name"], record["surname"] = p1, p2, p3
+    elif is_valid_value(record.get("first_name")) or is_valid_value(record.get("surname")):
+        record["full_name"] = join_name_parts(
+            record.get("first_name", ""),
+            record.get("middle_name", ""),
+            record.get("surname", ""),
+        )
 
-    in_sid = normalize_id(merged.get("student_id"))
-    in_usi = normalize_id(merged.get("usi"))
-    in_pass = normalize_id(merged.get("passport_number"))
-    in_email = normalize_email(merged.get("email"))
-    in_name = sanitize_name(merged.get("full_name")).lower()
+    sid = normalize_id(record.get("student_id"))
+    usi = normalize_id(record.get("usi"))
+    passport = normalize_id(record.get("passport_number"))
+    email = normalize_email(record.get("email"))
+    full_name = str(record.get("full_name", "")).strip()
 
-    target_row = None
-    for r in range(2, ws.max_row + 1):
-        r_sid = normalize_id(ws.cell(row=r, column=col_idx["Student Id"]).value)
-        r_usi = normalize_id(ws.cell(row=r, column=col_idx["Usi"]).value)
-        r_pass = normalize_id(ws.cell(row=r, column=col_idx["Passport Number"]).value)
-        r_email = normalize_email(ws.cell(row=r, column=col_idx["Email"]).value)
-        r_name = sanitize_name(ws.cell(row=r, column=col_idx["Full Name"]).value).lower()
-
-        if (
-            (in_sid and in_sid == r_sid)
-            or (in_usi and in_usi == r_usi)
-            or (in_pass and in_pass == r_pass)
-            or (in_email and in_email == r_email)
-            or (in_name not in {"", "unknown", "unidentified_student"} and in_name == r_name)
-        ):
-            target_row = r
+    match_idx = None
+    for idx, row in df.iterrows():
+        if sid and normalize_id(row.get("student_id")) == sid:
+            match_idx = idx
+            break
+        if usi and normalize_id(row.get("usi")) == usi:
+            match_idx = idx
+            break
+        if passport and normalize_id(row.get("passport_number")) == passport:
+            match_idx = idx
+            break
+        if email and normalize_email(row.get("email")) == email:
+            match_idx = idx
             break
 
-    if target_row is None:
-        target_row = ws.max_row + 1
-        if not is_valid_value(merged.get("student_id")):
-            merged["student_id"] = _generate_next_student_id(ws, col_idx)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    for field_key, header_name in FIELD_TO_HEADER.items():
-        c = col_idx[header_name]
-        existing_val = ws.cell(row=target_row, column=c).value
-        new_val = merged.get(field_key)
+    if match_idx is not None:
+        for col in COLUMNS:
+            if col == "last_updated":
+                df.at[match_idx, col] = now_str
+                continue
+            if col == "application_status":
+                if force_status:
+                    df.at[match_idx, col] = force_status
+                elif not is_valid_value(df.at[match_idx, col]):
+                    df.at[match_idx, col] = "Pending Review"
+                continue
+            new_val = str(record.get(col, "")).strip() if is_valid_value(record.get(col)) else ""
+            if new_val:
+                df.at[match_idx, col] = new_val
+        resolved_sid = str(df.at[match_idx, "student_id"]).strip()
+        resolved_name = str(df.at[match_idx, "full_name"]).strip() or full_name
+    else:
+        new_row = {
+            col: (str(record.get(col, "")).strip() if is_valid_value(record.get(col)) else "")
+            for col in COLUMNS
+        }
+        new_row["student_id"] = sid
+        new_row["full_name"] = full_name
+        new_row["application_status"] = force_status or "Pending Review"
+        new_row["last_updated"] = now_str
+        df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+        resolved_sid = sid
+        resolved_name = full_name
 
-        if field_key == "application_status" and force_status:
-            ws.cell(row=target_row, column=c).value = force_status
-        elif override_fields and field_key in override_fields and is_valid_value(override_fields[field_key]):
-            ws.cell(row=target_row, column=c).value = str(override_fields[field_key]).strip()
-        elif is_valid_value(new_val) and (
-            not is_valid_value(existing_val) or field_key in {"document_type", "confidence_notes"}
-        ):
-            ws.cell(row=target_row, column=c).value = str(new_val).strip()
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df[COLUMNS].fillna("").to_excel(writer, index=False, sheet_name="Students")
+    buf.seek(0)
+    dbx.files_upload(buf.read(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
 
-    if not is_valid_value(ws.cell(row=target_row, column=col_idx["Student Id"]).value):
-        ws.cell(row=target_row, column=col_idx["Student Id"]).value = _generate_next_student_id(ws, col_idx)
-
-    ws.cell(row=target_row, column=col_idx["Last Updated"]).value = datetime.now().strftime(
-        "%Y-%m-%d %H:%M"
-    )
-    resolved_sid = str(ws.cell(row=target_row, column=col_idx["Student Id"]).value or "")
-    resolved_name = str(ws.cell(row=target_row, column=col_idx["Full Name"]).value or "Unknown")
-
-    _save_workbook(dbx, wb)
-    return resolved_sid, resolved_name
-
-
-def get_all_students() -> list[dict]:
-    dbx = get_dbx()
-    wb = _load_or_create_workbook(dbx)
-    ws = wb.active
-    headers = [str(cell.value or "").strip() for cell in ws[1]]
-    records = []
-    for r in range(2, ws.max_row + 1):
-        row_obj = {"_row_idx": r}
-        has_data = False
-        for c_idx, h in enumerate(headers, start=1):
-            if h:
-                val = ws.cell(row=r, column=c_idx).value
-                row_obj[h] = "" if val is None else str(val)
-                if row_obj[h].strip():
-                    has_data = True
-        if has_data:
-            records.append(row_obj)
-    return records
-
-
-def update_student_status(student_identifier: str, new_status: str) -> bool:
-    dbx = get_dbx()
-    wb = _load_or_create_workbook(dbx)
-    ws = wb.active
-    col_idx = {h: i + 1 for i, h in enumerate(HEADERS)}
-    target = normalize_id(student_identifier)
-    for r in range(2, ws.max_row + 1):
-        r_sid = normalize_id(ws.cell(row=r, column=col_idx["Student Id"]).value)
-        r_pass = normalize_id(ws.cell(row=r, column=col_idx["Passport Number"]).value)
-        r_name = normalize_id(ws.cell(row=r, column=col_idx["Full Name"]).value)
-        if target and target in {r_sid, r_pass, r_name}:
-            ws.cell(row=r, column=col_idx["Application Status"]).value = new_status
-            ws.cell(row=r, column=col_idx["Last Updated"]).value = datetime.now().strftime(
-                "%Y-%m-%d %H:%M"
-            )
-            _save_workbook(dbx, wb)
-            return True
-    return False
+    return resolved_sid or "Pending CoE", resolved_name
