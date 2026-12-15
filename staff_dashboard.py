@@ -689,9 +689,9 @@ def is_within_last_7_days(ts_str: str) -> bool:
             continue
     return False
 
-is_legacy_cohort = df["student_id"].str.upper().str.match(r"^VTI26M1([0-6]\d|7[0-2])$")
-recent_mask = df["created_at"].apply(is_within_last_7_days) | (
-    (~is_legacy_cohort) & df["last_updated"].apply(is_within_last_7_days)
+is_portal_status = ~df["application_status"].isin(["Enrolled (CoE Issued)", "Discontinued"])
+recent_mask = is_portal_status & (
+    df["created_at"].apply(is_within_last_7_days) | df["last_updated"].apply(is_within_last_7_days)
 )
 recent_df = df[recent_mask].copy()
 
