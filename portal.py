@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 from google import genai
@@ -25,7 +26,10 @@ st.set_page_config(
     layout="centered",
 )
 
-COURSE_OPTIONS = [
+CONFIG_PATH = "/VTI 2026/VTI-New-Student/portal_config.json"
+APP_FORM_FILE = "VTI-Application-Form-Version-5.2-October-2026.pdf"
+
+DEFAULT_COURSES = [
     "BSB40120 - Certificate IV in Business",
     "BSB50120 - Diploma of Business",
     "BSB60120 - Advanced Diploma of Business",
@@ -38,16 +42,13 @@ COURSE_OPTIONS = [
     "Other / Dual Package",
 ]
 
-INTAKE_OPTIONS = [
+DEFAULT_INTAKES = [
     "2026 - Term 1 (Feb)",
     "2026 - Term 2 (May)",
     "2026 - Term 3 (Jul)",
-    "2026 - Term 4 (Sep)",
-    "2026 - Term 5 (Nov)",
+    "2026 - Term 4 (Oct)",
     "2027 - Term 1 (Feb)",
     "2027 - Term 2 (May)",
-    "2027 - Term 3 (Jul)",
-    "2027 - Term 4 (Sep)",
 ]
 
 CAMPUS_OPTIONS = [
@@ -59,7 +60,25 @@ CAMPUS_OPTIONS = [
     "Online / Blended",
 ]
 
-MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+MODELS = [
+    "models/gemini-3.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "models/gemini-3.5-flash",
+    "gemini-3.5-flash",
+]
+
+def load_live_dropdowns() -> tuple[list[str], list[str]]:
+    try:
+        dbx = get_dbx()
+        _, res = dbx.files_download(CONFIG_PATH)
+        data = json.loads(res.content.decode("utf-8"))
+        courses = data.get("courses") or DEFAULT_COURSES
+        intakes = data.get("intakes") or DEFAULT_INTAKES
+        return courses, intakes
+    except Exception:
+        return DEFAULT_COURSES, DEFAULT_INTAKES
+
+LIVE_COURSES, LIVE_INTAKES = load_live_dropdowns()
 
 def get_gemini_client():
     api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
@@ -140,6 +159,15 @@ def process_and_archive(
 st.title("🎓 Vocational Training Institute (VTI)")
 st.caption("RTO 41111 | CRICOS 03487C — International Student Admissions Portal")
 
+if Path(APP_FORM_FILE).exists():
+    st.download_button(
+        label="📄 Download VTI Application Form (Version 5.2 – October 2026)",
+        data=Path(APP_FORM_FILE).read_bytes(),
+        file_name=APP_FORM_FILE,
+        mime="application/pdf",
+        use_container_width=True,
+    )
+
 student_type = st.radio(
     "Select Applicant Type:",
     [
@@ -164,14 +192,14 @@ if student_type == "New Student Application":
         col1, col2 = st.columns(2)
         with col1:
             email = st.text_input("Email Address *")
-            course_choice = st.selectbox("Course Selection *", COURSE_OPTIONS)
+            course_choice = st.selectbox("Course Selection *", LIVE_COURSES)
         with col2:
             passport_no = st.text_input("Passport Number *")
             phone = st.text_input("Mobile Phone Number *")
 
         col3, col4 = st.columns(2)
         with col3:
-            intake_choice = st.selectbox("Preferred Intake Year / Term *", INTAKE_OPTIONS)
+            intake_choice = st.selectbox("Preferred Intake Year / Term *", LIVE_INTAKES)
         with col4:
             campus_choice = st.selectbox("Preferred Campus / Location *", CAMPUS_OPTIONS)
 
@@ -229,82 +257,89 @@ if student_type == "New Student Application":
                 if oshc_doc:
                     uploads.append((oshc_doc, "OSHC"))
 
-                assigned_sid = ""
-                with st.spinner("Uploading and extracting documents with VTI AI..."):
+                with st.spinner("Scanning and archiving your application documents..."):
                     for f_obj, label in uploads:
-                        assigned_sid, _ = process_and_archive(f_obj, label, overrides)
+                        resolved_sid, resolved_name = process_and_archive(
+                            f_obj,
+                            label,
+                            override_fields=overrides,
+                            force_status="New Application / Docs Received",
+                        )
 
                 st.success(
-                    f"✅ Thank you, **{combined_full_name}**! Assigned Student ID: **{assigned_sid}**. Submitted {len(uploads)} document(s) to VTI Admissions."
+                    f"✅ Thank you, **{combined_full_name}**! Your application for **{course_choice}** "
+                    f"({intake_choice} – {campus_choice}) has been received and queued for Admissions review."
                 )
 else:
-    st.subheader("Existing Student Document & Payment Upload")
-    lookup_query = st.text_input("Enter your Email Address, Passport Number, USI, or VTI Student ID:")
+    st.subheader("Existing Student — Upload Missing Docs, Signed Offer, or $1,500 Deposit Receipt")
+    with st.form("existing_student_form", clear_on_submit=True):
+        ex_c1, ex_c2 = st.columns(2)
+        with ex_c1:
+            ex_name = st.text_input("Full Legal Name *")
+            ex_email = st.text_input("Registered Email Address *")
+        with ex_c2:
+            ex_sid = st.text_input("Student ID (if already issued, e.g. VTI26M105)")
+            ex_passport = st.text_input("Passport Number *")
 
-    if lookup_query.strip():
-        q_norm = normalize_id(lookup_query)
-        q_email = normalize_email(lookup_query)
-        all_students = get_all_students()
-        matched = None
-        for row in all_students:
-            if (
-                (q_norm and q_norm in {
-                    normalize_id(row.get("Student Id")),
-                    normalize_id(row.get("Passport Number")),
-                    normalize_id(row.get("Usi")),
-                })
-                or (q_email and q_email == normalize_email(row.get("Email")))
-            ):
-                matched = row
-                break
+        upload_purpose = st.selectbox(
+            "What are you uploading today? *",
+            [
+                "Signed Offer Letter & $1,500 Deposit Receipt",
+                "Missing / Additional Supporting Documents",
+            ],
+        )
 
-        if not matched:
-            st.warning("No matching student record found. Please check your Student ID, Passport Number, or Email.")
-        else:
-            st.info(
-                f"Found Record: **{matched.get('Full Name', '')}** (`{matched.get('Student Id', '')}`) — Current Status: **{matched.get('Application Status', '')}**"
-            )
-            with st.form("existing_student_form", clear_on_submit=True):
-                doc_category = st.selectbox(
-                    "Document Type Being Uploaded:",
-                    [
-                        "Missing Application Document",
-                        "Signed Offer Letter & $1,500 Deposit Receipt",
-                        "OSHC Health Cover Certificate",
-                        "English Proficiency Test",
-                        "Other Supporting Document",
-                    ],
+        signed_offer = st.file_uploader(
+            "Signed Letter of Offer (PDF / Image)",
+            type=["pdf", "png", "jpg", "jpeg"],
+        )
+        deposit_receipt = st.file_uploader(
+            "$1,500 Tuition Deposit Payment Receipt (PDF / Image)",
+            type=["pdf", "png", "jpg", "jpeg"],
+        )
+        extra_docs = st.file_uploader(
+            "Additional / Missing Documents (optional)",
+            type=["pdf", "png", "jpg", "jpeg"],
+            accept_multiple_files=True,
+        )
+
+        ex_submitted = st.form_submit_button("Upload Documents", type="primary")
+
+        if ex_submitted:
+            if not ex_name.strip() or not ex_email.strip() or not ex_passport.strip():
+                st.error("Please enter your Full Legal Name, Email Address, and Passport Number.")
+            elif not signed_offer and not deposit_receipt and not extra_docs:
+                st.error("Please attach at least one document to upload.")
+            else:
+                new_status = (
+                    "Signed Offer & $1,500 Deposit Received"
+                    if upload_purpose.startswith("Signed Offer")
+                    else "New Application / Docs Received"
                 )
-                extra_files = st.file_uploader(
-                    "Upload File(s) (PDF, JPG, PNG) *",
-                    type=["pdf", "png", "jpg", "jpeg"],
-                    accept_multiple_files=True,
-                )
-                upload_btn = st.form_submit_button("Upload Documents", type="primary")
+                ex_overrides = {
+                    "student_id": normalize_id(ex_sid) if ex_sid.strip() else "",
+                    "full_name": ex_name.strip(),
+                    "email": normalize_email(ex_email),
+                    "passport_number": ex_passport.strip().upper(),
+                }
+                ex_uploads = []
+                if signed_offer:
+                    ex_uploads.append((signed_offer, "SignedOfferLetter"))
+                if deposit_receipt:
+                    ex_uploads.append((deposit_receipt, "DepositReceipt_1500"))
+                for idx, doc in enumerate(extra_docs, start=1):
+                    ex_uploads.append((doc, f"SupportingDoc_{idx}"))
 
-                if upload_btn:
-                    if not extra_files:
-                        st.error("Please attach at least one file.")
-                    else:
-                        new_status = (
-                            "Signed Offer & $1,500 Deposit Received"
-                            if "Deposit" in doc_category
-                            else None
+                with st.spinner("Uploading and linking documents to your student record..."):
+                    for f_obj, label in ex_uploads:
+                        process_and_archive(
+                            f_obj,
+                            label,
+                            override_fields=ex_overrides,
+                            force_status=new_status,
                         )
-                        overrides = {
-                            "student_id": matched.get("Student Id", ""),
-                            "full_name": matched.get("Full Name", ""),
-                            "passport_number": matched.get("Passport Number", ""),
-                            "email": matched.get("Email", ""),
-                            "course_applied": matched.get("Course Applied", ""),
-                            "intake_date": matched.get("Intake Date", ""),
-                        }
-                        with st.spinner("Uploading and updating your VTI record..."):
-                            for idx, f_obj in enumerate(extra_files, start=1):
-                                process_and_archive(
-                                    f_obj,
-                                    f"{sanitize_name(doc_category)}_{idx}",
-                                    overrides,
-                                    force_status=new_status,
-                                )
-                        st.success("✅ Documents uploaded and merged into your VTI record!")
+
+                st.success(
+                    f"✅ Documents uploaded for **{ex_name.strip()}**! Our Admissions team has been notified "
+                    f"and your status is now **{new_status}**."
+                )
