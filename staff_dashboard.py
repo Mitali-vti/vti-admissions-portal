@@ -629,3 +629,355 @@ def run_silent_bulk_import(
         with st.expander(f"⚠️ {len(errors_log)} file(s) had errors — click to view"):
             for err in errors_log:
                 st.write(f"- {err}")
+st.title("🎓 Vocational Training Institute — Staff Admissions Dashboard")
+
+top_bar1, top_bar2 = st.columns([4, 1])
+with top_bar1:
+    st.caption(f"Connected to Dropbox Team Folder: `{BASE_DIR}`")
+with top_bar2:
+    if st.button("🔄 Refresh Data"):
+        st.rerun()
+
+with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
+    st.caption(
+        "Creates <Course (Year)>/<Term or Discontinued>/<Student> folders inside VTI-New-Student, extracts details with Gemini, "
+        "and merges them into the master register. Zero emails are sent."
+    )
+    col_b1, col_b2 = st.columns(2)
+    with col_b1:
+        source_folder_path = st.text_input("Dropbox Source Folder Path", value="/VTI 2026/Student Details")
+        student_filter_input = st.text_input("Filter by Student ID or Name (optional, e.g. VTI26M148)", value="")
+    with col_b2:
+        default_import_campus = st.selectbox("Default Campus for Imported Records", CAMPUS_OPTIONS)
+        batch_size = st.number_input("Folders per batch (prevents timeout)", min_value=1, max_value=100, value=15)
+    import_mode_choice = st.selectbox(
+        "Batch Selection Mode (ignored when Filter box is filled)",
+        [
+            "Only incomplete rows (missing Passport/USI/Email/Course)",
+            "Only brand-new folders not yet in Excel",
+            "Force re-extract all folders",
+        ],
+    )
+
+    if st.button("🚀 Run Silent Bulk Import Now"):
+        run_silent_bulk_import(
+            source_root=source_folder_path.strip(),
+            default_campus=default_import_campus,
+            batch_limit=int(batch_size),
+            import_mode=import_mode_choice,
+            student_filter=student_filter_input,
+        )
+
+df = load_master_df()
+
+def is_within_last_7_days(ts_str: str) -> bool:
+    s = clean_val(ts_str)
+    if not s:
+        return False
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(s[:16], fmt)
+            return (datetime.now() - dt).days <= 7
+        except ValueError:
+            continue
+    return False
+
+is_legacy_cohort = df["student_id"].str.upper().str.match(r"^VTI26M1([0-6]\d|7[0-2])$")
+recent_mask = df["created_at"].apply(is_within_last_7_days) | (
+    (~is_legacy_cohort) & df["last_updated"].apply(is_within_last_7_days)
+)
+recent_df = df[recent_mask].copy()
+
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Total College Students", len(df))
+m2.metric("🆕 New (Last 7 Days)", len(recent_df))
+m3.metric("Enrolled (CoE Issued)", int((df["application_status"] == "Enrolled (CoE Issued)").sum()))
+m4.metric(
+    "Pending / Incomplete",
+    int(
+        df["application_status"].isin(
+            [
+                "Pending Review",
+                "Documents Incomplete",
+                "New Application / Docs Received",
+                "Signed Offer & $1,500 Deposit Received",
+            ]
+        ).sum()
+    ),
+)
+m5.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
+active_courses = df[df["course_applied"].apply(lambda x: bool(clean_val(x)))]["course_applied"].value_counts()
+if not active_courses.empty:
+    with st.expander("📊 Students Enrolled per Course", expanded=False):
+        c_cols = st.columns(min(len(active_courses), 4))
+        for idx, (c_name, c_count) in enumerate(active_courses.items()):
+            c_cols[idx % len(c_cols)].metric(c_name, int(c_count))
+
+st.divider()
+st.subheader("🆕 New Portal Enrolments & Applications (Last 7 Days)")
+if recent_df.empty:
+    st.info("No brand-new portal applications submitted in the last 7 days.")
+else:
+    recent_display = recent_df.drop(columns=["full_name"]).copy()
+    recent_display.columns = [c.replace("_", " ").title() for c in recent_display.columns]
+    st.dataframe(recent_display, use_container_width=True, hide_index=True)
+
+st.divider()
+st.subheader("🔍 Cohort Filters & Export (Select a Course to View Students)")
+f1, f2, f3, f4 = st.columns(4)
+
+all_course_choices = sorted(set(COURSE_OPTIONS + [c for c in df["course_applied"].unique() if clean_val(c)]))
+all_campus_choices = sorted(set(CAMPUS_OPTIONS + [c for c in df["campus_location"].unique() if clean_val(c)]))
+
+with f1:
+    sel_courses = st.multiselect("Course *", all_course_choices)
+with f2:
+    sel_intakes = st.multiselect("Intake Year / Term", sorted([i for i in df["intake_date"].unique() if clean_val(i)]))
+with f3:
+    sel_campuses = st.multiselect("Campus / Location", all_campus_choices)
+with f4:
+    sel_statuses = st.multiselect("Application Status", sorted([s for s in df["application_status"].unique() if clean_val(s)]))
+
+if not sel_courses and not sel_intakes and not sel_campuses and not sel_statuses:
+    st.info("👆 Select a **Course** above to view and export students enrolled in that course.")
+    filtered_df = df.iloc[0:0].copy()
+else:
+    filtered_df = df.copy()
+    if sel_courses:
+        filtered_df = filtered_df[filtered_df["course_applied"].isin(sel_courses)]
+    if sel_intakes:
+        filtered_df = filtered_df[filtered_df["intake_date"].isin(sel_intakes)]
+    if sel_campuses:
+        filtered_df = filtered_df[filtered_df["campus_location"].isin(sel_campuses)]
+    if sel_statuses:
+        filtered_df = filtered_df[filtered_df["application_status"].isin(sel_statuses)]
+
+    display_df = filtered_df.drop(columns=["full_name"]).copy()
+    display_df.columns = [c.replace("_", " ").title() for c in display_df.columns]
+    st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+    exp1, exp2 = st.columns(2)
+    with exp1:
+        st.download_button(
+            label="⬇️ Download Filtered CSV",
+            data=filtered_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
+    with exp2:
+        xlsx_buf = io.BytesIO()
+        with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+            filtered_df.to_excel(writer, index=False, sheet_name="Filtered Students")
+        xlsx_buf.seek(0)
+        st.download_button(
+            label="⬇️ Download Filtered Excel (.xlsx)",
+            data=xlsx_buf.read(),
+            file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+st.divider()
+st.subheader("📋 Student Record Review & Actions")
+
+if df.empty:
+    st.info("No student records found yet.")
+else:
+    dbx = get_dbx()
+    student_labels = [
+        f"{row['student_id'] or 'NO-ID'} — {row['full_name'] or 'Unnamed'} ({row['application_status']})"
+        for _, row in df.iterrows()
+    ]
+    selected_idx = st.selectbox(
+        "Select a student to inspect, edit, or download documents",
+        range(len(df)),
+        format_func=lambda i: student_labels[i],
+    )
+    row = df.iloc[selected_idx]
+    st.markdown(f"### {row['full_name']} (`{row['student_id'] or 'No ID'}`)")
+
+    with st.form(f"edit_student_form_{selected_idx}"):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            ed_sid = st.text_input("Student ID", value=row["student_id"])
+            ed_first = st.text_input("First Name", value=row["first_name"])
+            ed_mid = st.text_input("Middle Name", value=row["middle_name"])
+            ed_sur = st.text_input("Surname", value=row["surname"])
+            ed_dob = st.text_input("Date of Birth", value=row["date_of_birth"])
+            ed_nat = st.text_input("Nationality", value=row["nationality"])
+            ed_pass = st.text_input("Passport Number", value=row["passport_number"])
+            ed_usi = st.text_input("USI", value=row["usi"])
+            ed_email = st.text_input("Email", value=row["email"])
+            ed_phone = st.text_input("Phone Number", value=row["phone_number"])
+        with c2:
+            ed_street = st.text_input("Australian Street Address", value=row["australian_street_address"])
+            ed_suburb = st.text_input("Australian Suburb / City", value=row["australian_suburb_city"])
+            ed_state = st.text_input("Australian State", value=row["australian_state"])
+            ed_post = st.text_input("Australian Postcode", value=row["australian_postcode"])
+            ed_aus_ph = st.text_input("Australian Phone", value=row["australian_phone"])
+            ed_em_name = st.text_input("Emergency Contact Name", value=row["emergency_contact_name"])
+            ed_em_rel = st.text_input("Emergency Contact Relationship", value=row["emergency_contact_relationship"])
+            ed_em_ph = st.text_input("Emergency Contact Phone", value=row["emergency_contact_phone"])
+        with c3:
+            curr_status = row["application_status"] if row["application_status"] in STATUS_OPTIONS else STATUS_OPTIONS[0]
+            ed_status = st.selectbox("Application Status", STATUS_OPTIONS, index=STATUS_OPTIONS.index(curr_status))
+            ed_course = st.text_input("Course Applied", value=row["course_applied"])
+            ed_intake = st.text_input("Intake Year / Term", value=row["intake_date"])
+            ed_campus = st.text_input("Campus / Location", value=row["campus_location"])
+            ed_qual = st.text_input("Previous Qualification", value=row["previous_qualification"])
+            ed_eng_type = st.text_input("English Test Type", value=row["english_test_type"])
+            ed_eng_score = st.text_input("English Test Score", value=row["english_test_score"])
+            ed_visa = st.text_input("Visa Subclass", value=row["visa_subclass"])
+            ed_visa_exp = st.text_input("Visa Expiry Date", value=row["visa_expiry_date"])
+
+        if st.form_submit_button("💾 Save Changes to Master Register"):
+            combined_name = join_name_parts(ed_first, ed_mid, ed_sur)
+            updates = {
+                "student_id": ed_sid, "first_name": ed_first, "middle_name": ed_mid,
+                "surname": ed_sur, "full_name": combined_name, "date_of_birth": ed_dob,
+                "nationality": ed_nat, "passport_number": ed_pass, "usi": ed_usi,
+                "email": ed_email, "phone_number": ed_phone,
+                "australian_street_address": ed_street, "australian_suburb_city": ed_suburb,
+                "australian_state": ed_state, "australian_postcode": ed_post,
+                "australian_phone": ed_aus_ph, "emergency_contact_name": ed_em_name,
+                "emergency_contact_relationship": ed_em_rel,
+                "emergency_contact_phone": ed_em_ph, "application_status": ed_status,
+                "course_applied": ed_course, "intake_date": ed_intake,
+                "campus_location": ed_campus, "previous_qualification": ed_qual,
+                "english_test_type": ed_eng_type, "english_test_score": ed_eng_score,
+                "visa_subclass": ed_visa, "visa_expiry_date": ed_visa_exp,
+                "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            }
+            for k, v in updates.items():
+                df.at[selected_idx, k] = v
+            save_master_df(df)
+            st.success("✅ Student record saved!")
+            st.rerun()
+    act1, act2, act3, act4 = st.columns(4)
+    with act1:
+        if st.button("✉️ Send Offer Letter", use_container_width=True, key=f"offer_{selected_idx}"):
+            s_name = clean_val(row["full_name"]) or "Student"
+            s_email = clean_val(row["email"])
+            s_course = clean_val(row["course_applied"]) or "your chosen course"
+            s_intake = clean_val(row["intake_date"]) or "2026"
+            df.at[selected_idx, "application_status"] = "Offer Letter Sent"
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            save_master_df(df)
+            subj = f"Letter of Offer – {s_course} | Vocational Training Institute"
+            body = (
+                f"Dear {s_name},\n\n"
+                f"Congratulations! We are pleased to issue your Letter of Offer for {s_course} "
+                f"(Intake: {s_intake}) at Vocational Training Institute (VTI).\n\n"
+                f"Please reply with your signed acceptance and $1,500 tuition deposit receipt via our "
+                f"Student Admissions Portal to proceed with your Confirmation of Enrolment (CoE).\n\n"
+                f"Kind regards,\nAdmissions Team\nVocational Training Institute (VTI)"
+            )
+            ok, msg = send_admissions_email(s_email, subj, body)
+            st.success(f"Status set to **Offer Letter Sent** ({msg})")
+            st.rerun()
+
+    with act2:
+        if st.button("✅ Verify Deposit & Issue CoE", use_container_width=True, key=f"coe_{selected_idx}"):
+            s_name = clean_val(row["full_name"]) or "Student"
+            s_email = clean_val(row["email"])
+            s_intake = clean_val(row["intake_date"]) or "2026"
+            s_course = clean_val(row["course_applied"]) or "General Course"
+            curr_sid = clean_val(row["student_id"]).upper()
+
+            new_sid = curr_sid if curr_sid.startswith("VTI") else generate_next_student_id(df, s_intake)
+            df.at[selected_idx, "student_id"] = new_sid
+            df.at[selected_idx, "application_status"] = "Enrolled (CoE Issued)"
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            existing_folder = find_student_folder(dbx, curr_sid, s_name)
+            target_folder = build_course_year_folder(s_intake, s_course, new_sid, s_name, "Enrolled (CoE Issued)")
+            ensure_nested_folder(dbx, "/".join(target_folder.split("/")[:-1]))
+            if existing_folder and existing_folder.startswith(BASE_DIR) and existing_folder != target_folder:
+                try:
+                    dbx.files_move_v2(existing_folder, target_folder)
+                except dropbox.exceptions.ApiError:
+                    pass
+
+            save_master_df(df)
+            subj = f"Confirmation of Enrolment (CoE) Issued – {new_sid}"
+            body = (
+                f"Dear {s_name},\n\n"
+                f"We confirm receipt of your tuition deposit. Your Confirmation of Enrolment (CoE) "
+                f"has now been issued.\n\n"
+                f"Your Official VTI Student ID: {new_sid}\n\n"
+                f"Welcome to Vocational Training Institute!\n\n"
+                f"Kind regards,\nAdmissions Team\nVocational Training Institute (VTI)"
+            )
+            ok, msg = send_admissions_email(s_email, subj, body)
+            st.success(f"✅ Assigned **{new_sid}** & set status to **Enrolled (CoE Issued)** ({msg})")
+            st.rerun()
+
+    with act3:
+        if st.button("🚫 Mark as Discontinued", use_container_width=True, key=f"disc_{selected_idx}"):
+            s_name = clean_val(row["full_name"]) or "Student"
+            s_intake = clean_val(row["intake_date"]) or "2026"
+            s_course = clean_val(row["course_applied"]) or "General Course"
+            curr_sid = clean_val(row["student_id"]).upper()
+
+            df.at[selected_idx, "application_status"] = "Discontinued"
+            df.at[selected_idx, "last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            existing_folder = find_student_folder(dbx, curr_sid, s_name)
+            disc_target = build_course_year_folder(s_intake, s_course, curr_sid, s_name, "Discontinued")
+            ensure_nested_folder(dbx, "/".join(disc_target.split("/")[:-1]))
+            if existing_folder and existing_folder.startswith(BASE_DIR) and existing_folder != disc_target:
+                try:
+                    dbx.files_move_v2(existing_folder, disc_target)
+                except dropbox.exceptions.ApiError:
+                    pass
+
+            save_master_df(df)
+            st.warning(f"Status updated to **Discontinued** & moved folder to `{disc_target}`.")
+            st.rerun()
+
+    with act4:
+        confirm_del = st.checkbox("Confirm delete", key=f"chk_del_{selected_idx}")
+        if st.button("🗑️ Delete Student", use_container_width=True, key=f"del_{selected_idx}", disabled=not confirm_del):
+            s_name = clean_val(row["full_name"]) or "Student"
+            curr_sid = clean_val(row["student_id"]).upper()
+
+            existing_folder = find_student_folder(dbx, curr_sid, s_name)
+            if existing_folder and existing_folder.startswith(BASE_DIR):
+                try:
+                    dbx.files_delete_v2(existing_folder)
+                except dropbox.exceptions.ApiError:
+                    pass
+
+            df = df.drop(index=selected_idx).reset_index(drop=True)
+            save_master_df(df)
+            st.success(f"🗑️ Deleted **{s_name}** from the master register and Dropbox.")
+            st.rerun()
+
+    st.markdown("#### 📁 Uploaded Documents in Dropbox")
+    matched_folder = find_student_folder(dbx, row["student_id"], row["full_name"])
+
+    if not matched_folder:
+        st.info(
+            f"No folder found yet in `VTI-New-Student` or `Student Details` for "
+            f"**{row['student_id'] or 'No ID'} — {row['full_name']}**."
+        )
+    else:
+        st.caption(f"Connected Folder: `{matched_folder}`")
+        try:
+            doc_entries = [
+                e for e in list_all_entries(dbx, matched_folder, recursive=True)
+                if isinstance(e, dropbox.files.FileMetadata)
+            ]
+            if not doc_entries:
+                st.info(f"No files found inside `{matched_folder}`.")
+            else:
+                for d_idx, f_meta in enumerate(doc_entries):
+                    col_f1, col_f2 = st.columns([4, 1])
+                    col_f1.write(f"📄 `{f_meta.name}` ({round(f_meta.size / 1024, 1)} KB)")
+                    _, f_res = dbx.files_download(f_meta.path_display)
+                    col_f2.download_button(
+                        label="Download",
+                        data=f_res.content,
+                        file_name=f_meta.name,
+                        key=f"dl_{selected_idx}_{d_idx}_{f_meta.id}",
+                    )
+        except dropbox.exceptions.ApiError as e:
+            st.error(f"Could not read files from `{matched_folder}`: {e}")
