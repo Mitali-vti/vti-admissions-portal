@@ -23,7 +23,6 @@ st.set_page_config(
     layout="wide",
 )
 
-
 def check_password() -> bool:
     if st.session_state.get("staff_authenticated"):
         return True
@@ -37,7 +36,6 @@ def check_password() -> bool:
         else:
             st.error("Incorrect password.")
     return False
-
 
 if not check_password():
     st.stop()
@@ -104,17 +102,41 @@ def get_dbx() -> dropbox.Dropbox:
     root_ns = account.root_info.root_namespace_id
     return raw_dbx.with_path_root(PathRoot.root(root_ns))
 
-
 @st.cache_resource
 def get_gemini_client() -> genai.Client:
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
+@st.cache_resource
+def get_working_gemini_model() -> str:
+    client = get_gemini_client()
+    preferred = [
+        "models/gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "models/gemini-3.5-flash",
+        "gemini-3.5-flash",
+        "models/gemini-3-flash",
+        "gemini-3-flash",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-2.5-pro",
+    ]
+    try:
+        available = [m.name for m in client.models.list()]
+        for cand in preferred:
+            if cand in available:
+                return cand
+            if f"models/{cand}" in available:
+                return f"models/{cand}"
+        for m_name in available:
+            if "flash" in m_name.lower() and "embedding" not in m_name.lower() and "audio" not in m_name.lower():
+                return m_name
+    except Exception:
+        pass
+    return "models/gemini-3.5-flash-lite"
 
 def sanitize_name(name: str) -> str:
     cleaned = re.sub(r"[^\w\s-]", "", str(name or "Unknown")).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
     return cleaned or "Unknown"
-
 
 def split_full_name(full_name: str) -> tuple[str, str, str]:
     parts = [p for p in str(full_name or "").strip().split() if p]
@@ -126,10 +148,8 @@ def split_full_name(full_name: str) -> tuple[str, str, str]:
         return parts[0], "", parts[1]
     return parts[0], " ".join(parts[1:-1]), parts[-1]
 
-
 def join_name_parts(first: str, middle: str, surname: str) -> str:
     return " ".join(p.strip() for p in [first, middle, surname] if p and p.strip())
-
 
 def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
     try:
@@ -140,7 +160,6 @@ def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
         except dropbox.exceptions.ApiError:
             pass
 
-
 def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
     res = dbx.files_list_folder(path, recursive=recursive)
     entries = list(res.entries)
@@ -149,7 +168,6 @@ def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
         entries.extend(res.entries)
     return entries
 
-
 def clean_val(val) -> str:
     if val is None:
         return ""
@@ -157,7 +175,6 @@ def clean_val(val) -> str:
     if s.lower() in {"n/a", "na", "none", "null", "nan", "unknown", ""}:
         return ""
     return s
-
 
 def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -> str | None:
     sid = clean_val(student_id).upper()
@@ -182,7 +199,6 @@ def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -
                     return f.path_display
     return None
 
-
 def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
     year_match = re.search(r"20(\d{2})", str(intake_date))
     yy = year_match.group(1) if year_match else "26"
@@ -197,7 +213,6 @@ def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
 
     next_num = (max(existing_nums) + 1) if existing_nums else 100
     return f"{prefix}{next_num}"
-
 
 def send_admissions_email(to_email: str, subject: str, body_text: str) -> tuple[bool, str]:
     if not clean_val(to_email) or "@" not in str(to_email):
@@ -268,7 +283,6 @@ def load_master_df() -> pd.DataFrame:
 
     return clean_df[COLUMNS]
 
-
 def save_master_df(df: pd.DataFrame):
     dbx = get_dbx()
     ensure_folder(dbx, BASE_DIR)
@@ -281,7 +295,6 @@ def save_master_df(df: pd.DataFrame):
         df.to_excel(writer, index=False, sheet_name="Students")
     buf.seek(0)
     dbx.files_upload(buf.read(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
-
 
 def upsert_student_record(
     doc: DocumentData,
@@ -363,7 +376,6 @@ def sanitize_folder_label(label: str, fallback: str = "General") -> str:
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned or fallback
 
-
 def build_course_year_folder(
     intake_date: str,
     course_applied: str,
@@ -386,7 +398,6 @@ def build_course_year_folder(
     student_folder = f"{sid_clean}_{s_clean}" if sid_clean else s_clean
     return f"{BASE_DIR}/{course_folder}/{sub_folder}/{student_folder}"
 
-
 def ensure_nested_folder(dbx: dropbox.Dropbox, full_path: str):
     parts = [p for p in full_path.strip("/").split("/") if p]
     curr = ""
@@ -400,7 +411,6 @@ def ensure_nested_folder(dbx: dropbox.Dropbox, full_path: str):
             except dropbox.exceptions.ApiError:
                 pass
 
-
 def get_mime_type(filename: str) -> str:
     ext = Path(filename).suffix.lower()
     return {
@@ -410,7 +420,6 @@ def get_mime_type(filename: str) -> str:
         ".jpeg": "image/jpeg",
         ".webp": "image/webp",
     }.get(ext, "application/octet-stream")
-
 
 def select_key_student_files(file_entries: list, max_files: int = 5) -> list:
     valid_exts = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
@@ -437,9 +446,9 @@ def select_key_student_files(file_entries: list, max_files: int = 5) -> list:
 
     return sorted(docs, key=score_file, reverse=True)[:max_files]
 
-
 def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     client = get_gemini_client()
+    model_name = get_working_gemini_model()
     prompt = (
         "Extract all student admission, identity, contact, address, emergency contact, "
         "course, intake, visa, and qualification details from this Australian vocational "
@@ -447,7 +456,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
         "Format dates as YYYY-MM-DD when possible."
     )
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=model_name,
         contents=[
             types.Part.from_bytes(data=file_bytes, mime_type=get_mime_type(filename)),
             prompt,
@@ -460,7 +469,6 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     )
     return DocumentData.model_validate_json(response.text)
 
-
 def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> DocumentData:
     for attempt in range(retries):
         try:
@@ -472,7 +480,6 @@ def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> Do
             else:
                 raise e
     return extract_legacy_file(file_bytes, filename)
-
 
 def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
     incomplete_sids = set()
@@ -633,7 +640,7 @@ st.title("🎓 Vocational Training Institute — Staff Admissions Dashboard")
 
 top_bar1, top_bar2 = st.columns([4, 1])
 with top_bar1:
-    st.caption(f"Connected to Dropbox Team Folder: `{BASE_DIR}`")
+    st.caption(f"Connected to Dropbox Team Folder: `{BASE_DIR}` | Active AI Model: `{get_working_gemini_model()}`")
 with top_bar2:
     if st.button("🔄 Refresh Data"):
         st.rerun()
@@ -775,6 +782,7 @@ else:
             file_name=f"vti_students_{datetime.now().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+
 st.divider()
 st.subheader("📋 Student Record Review & Actions")
 
