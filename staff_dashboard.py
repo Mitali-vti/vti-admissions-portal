@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import smtplib
@@ -42,13 +43,14 @@ if not check_password():
 
 BASE_DIR = "/VTI 2026/VTI-New-Student"
 EXCEL_PATH = f"{BASE_DIR}/extracted_data.xlsx"
+CONFIG_PATH = f"{BASE_DIR}/portal_config.json"
 PROCESSED_DIR = BASE_DIR
 LEGACY_DIRS = [
     "/VTI 2026/Student Details",
     "/VTI 2026/Student Details/Discontinue",
 ]
 
-COURSE_OPTIONS = [
+DEFAULT_COURSES = [
     "BSB40120 - Certificate IV in Business",
     "BSB50120 - Diploma of Business",
     "BSB60120 - Advanced Diploma of Business",
@@ -59,6 +61,15 @@ COURSE_OPTIONS = [
     "CHC33021 - Certificate III in Individual Support",
     "CHC52021 - Diploma of Community Services",
     "Other / Dual Package",
+]
+
+DEFAULT_INTAKES = [
+    "2026 - Term 1 (Feb)",
+    "2026 - Term 2 (May)",
+    "2026 - Term 3 (Jul)",
+    "2026 - Term 4 (Oct)",
+    "2027 - Term 1 (Feb)",
+    "2027 - Term 2 (May)",
 ]
 
 CAMPUS_OPTIONS = [
@@ -159,6 +170,24 @@ def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
             dbx.files_create_folder_v2(folder_path)
         except dropbox.exceptions.ApiError:
             pass
+
+def load_portal_config() -> dict:
+    dbx = get_dbx()
+    try:
+        _, res = dbx.files_download(CONFIG_PATH)
+        data = json.loads(res.content.decode("utf-8"))
+        return {
+            "courses": data.get("courses") or list(DEFAULT_COURSES),
+            "intakes": data.get("intakes") or list(DEFAULT_INTAKES),
+        }
+    except Exception:
+        return {"courses": list(DEFAULT_COURSES), "intakes": list(DEFAULT_INTAKES)}
+
+def save_portal_config(courses: list[str], intakes: list[str]):
+    dbx = get_dbx()
+    ensure_folder(dbx, BASE_DIR)
+    payload = json.dumps({"courses": courses, "intakes": intakes}, indent=2).encode("utf-8")
+    dbx.files_upload(payload, CONFIG_PATH, mode=dropbox.files.WriteMode.overwrite)
 
 def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
     res = dbx.files_list_folder(path, recursive=recursive)
@@ -498,7 +527,7 @@ def run_silent_bulk_import(
     source_root: str,
     default_campus: str,
     batch_limit: int = 15,
-    import_mode: str = "Only incomplete rows (missing Passport/USI/Email/Course)",
+    import_mode: str = "Only brand-new folders not yet in Excel",
     student_filter: str = "",
 ):
     dbx = get_dbx()
@@ -636,6 +665,10 @@ def run_silent_bulk_import(
         with st.expander(f"⚠️ {len(errors_log)} file(s) had errors — click to view"):
             for err in errors_log:
                 st.write(f"- {err}")
+portal_cfg = load_portal_config()
+COURSE_OPTIONS = portal_cfg["courses"]
+INTAKE_OPTIONS = portal_cfg["intakes"]
+
 st.title("🎓 Vocational Training Institute — Staff Admissions Dashboard")
 
 top_bar1, top_bar2 = st.columns([4, 1])
@@ -644,6 +677,44 @@ with top_bar1:
 with top_bar2:
     if st.button("🔄 Refresh Data"):
         st.rerun()
+
+with st.expander("⚙️ Manage Student Portal Dropdowns (Courses & Intake Years)", expanded=False):
+    st.caption("Any Course or Intake Year/Term you add or remove here updates the Student Admissions Portal immediately.")
+    cfg_col1, cfg_col2 = st.columns(2)
+
+    with cfg_col1:
+        st.markdown("**Available Courses**")
+        new_course = st.text_input("Add New Course (e.g. BSB50420 - Diploma of Leadership)", key="add_course_inp")
+        if st.button("➕ Add Course"):
+            if new_course.strip() and new_course.strip() not in COURSE_OPTIONS:
+                updated_courses = COURSE_OPTIONS + [new_course.strip()]
+                save_portal_config(updated_courses, INTAKE_OPTIONS)
+                st.success(f"Added **{new_course.strip()}** to Student Portal!")
+                st.rerun()
+
+        del_course = st.selectbox("Remove a Course", [""] + COURSE_OPTIONS, key="del_course_sel")
+        if st.button("🗑️ Remove Selected Course") and del_course:
+            updated_courses = [c for c in COURSE_OPTIONS if c != del_course]
+            save_portal_config(updated_courses, INTAKE_OPTIONS)
+            st.warning(f"Removed **{del_course}** from Student Portal.")
+            st.rerun()
+
+    with cfg_col2:
+        st.markdown("**Available Intake Years / Terms**")
+        new_intake = st.text_input("Add New Intake Year / Term (e.g. 2027 - Term 3 (Jul))", key="add_intake_inp")
+        if st.button("➕ Add Intake"):
+            if new_intake.strip() and new_intake.strip() not in INTAKE_OPTIONS:
+                updated_intakes = INTAKE_OPTIONS + [new_intake.strip()]
+                save_portal_config(COURSE_OPTIONS, updated_intakes)
+                st.success(f"Added **{new_intake.strip()}** to Student Portal!")
+                st.rerun()
+
+        del_intake = st.selectbox("Remove an Intake", [""] + INTAKE_OPTIONS, key="del_intake_sel")
+        if st.button("🗑️ Remove Selected Intake") and del_intake:
+            updated_intakes = [i for i in INTAKE_OPTIONS if i != del_intake]
+            save_portal_config(COURSE_OPTIONS, updated_intakes)
+            st.warning(f"Removed **{del_intake}** from Student Portal.")
+            st.rerun()
 
 with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"):
     st.caption(
@@ -660,8 +731,8 @@ with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"
     import_mode_choice = st.selectbox(
         "Batch Selection Mode (ignored when Filter box is filled)",
         [
-            "Only incomplete rows (missing Passport/USI/Email/Course)",
             "Only brand-new folders not yet in Excel",
+            "Only incomplete rows (missing Passport/USI/Email/Course)",
             "Force re-extract all folders",
         ],
     )
