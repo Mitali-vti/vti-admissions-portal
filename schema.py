@@ -74,6 +74,10 @@ class DocumentData(BaseModel):
         description="Email address of the emergency contact if listed",
     )
     # Course & Cohort Details
+    course_applied: Optional[str] = Field(
+        default=None,
+        description="Course, degree, or program applied for including course code (e.g., BSB80120 - Graduate Diploma of Management (Learning))",
+    )
     course_or_program: Optional[str] = Field(
         default=None,
         description="Course, degree, or program applied for including course code",
@@ -92,3 +96,4 @@ class DocumentData(BaseModel):
         default="Clear",
         description="Note any blurry, handwritten, or blank fields here, otherwise 'Clear'",
     )
+
