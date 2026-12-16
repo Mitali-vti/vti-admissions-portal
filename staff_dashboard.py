@@ -24,6 +24,7 @@ st.set_page_config(
     layout="wide",
 )
 
+
 def check_password() -> bool:
     if st.session_state.get("staff_authenticated"):
         return True
@@ -37,6 +38,7 @@ def check_password() -> bool:
         else:
             st.error("Incorrect password.")
     return False
+
 
 if not check_password():
     st.stop()
@@ -102,6 +104,8 @@ COLUMNS = [
     "english_test_score", "visa_subclass", "visa_expiry_date",
     "created_at", "last_updated",
 ]
+
+
 @st.cache_resource
 def get_dbx() -> dropbox.Dropbox:
     raw_dbx = dropbox.Dropbox(
@@ -113,9 +117,11 @@ def get_dbx() -> dropbox.Dropbox:
     root_ns = account.root_info.root_namespace_id
     return raw_dbx.with_path_root(PathRoot.root(root_ns))
 
+
 @st.cache_resource
 def get_gemini_client() -> genai.Client:
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
 
 @st.cache_resource
 def get_working_gemini_model() -> str:
@@ -144,10 +150,12 @@ def get_working_gemini_model() -> str:
         pass
     return "models/gemini-3.5-flash-lite"
 
+
 def sanitize_name(name: str) -> str:
     cleaned = re.sub(r"[^\w\s-]", "", str(name or "Unknown")).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
     return cleaned or "Unknown"
+
 
 def split_full_name(full_name: str) -> tuple[str, str, str]:
     parts = [p for p in str(full_name or "").strip().split() if p]
@@ -159,9 +167,9 @@ def split_full_name(full_name: str) -> tuple[str, str, str]:
         return parts[0], "", parts[1]
     return parts[0], " ".join(parts[1:-1]), parts[-1]
 
+
 def join_name_parts(first: str, middle: str, surname: str) -> str:
     return " ".join(p.strip() for p in [first, middle, surname] if p and p.strip())
-
 def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
     try:
         dbx.files_get_metadata(folder_path)
@@ -170,6 +178,7 @@ def ensure_folder(dbx: dropbox.Dropbox, folder_path: str):
             dbx.files_create_folder_v2(folder_path)
         except dropbox.exceptions.ApiError:
             pass
+
 
 def load_portal_config() -> dict:
     dbx = get_dbx()
@@ -183,11 +192,13 @@ def load_portal_config() -> dict:
     except Exception:
         return {"courses": list(DEFAULT_COURSES), "intakes": list(DEFAULT_INTAKES)}
 
+
 def save_portal_config(courses: list[str], intakes: list[str]):
     dbx = get_dbx()
     ensure_folder(dbx, BASE_DIR)
     payload = json.dumps({"courses": courses, "intakes": intakes}, indent=2).encode("utf-8")
     dbx.files_upload(payload, CONFIG_PATH, mode=dropbox.files.WriteMode.overwrite)
+
 
 def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
     res = dbx.files_list_folder(path, recursive=recursive)
@@ -197,6 +208,7 @@ def list_all_entries(dbx: dropbox.Dropbox, path: str, recursive: bool = False):
         entries.extend(res.entries)
     return entries
 
+
 def clean_val(val) -> str:
     if val is None:
         return ""
@@ -204,6 +216,15 @@ def clean_val(val) -> str:
     if s.lower() in {"n/a", "na", "none", "null", "nan", "unknown", ""}:
         return ""
     return s
+
+
+def extract_course_from_doc(doc_data) -> str:
+    for attr in ("course_applied", "course_name", "course", "qualification_name", "program_name"):
+        val = clean_val(getattr(doc_data, attr, ""))
+        if val:
+            return val
+    return ""
+
 
 def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -> str | None:
     sid = clean_val(student_id).upper()
@@ -228,12 +249,13 @@ def find_student_folder(dbx: dropbox.Dropbox, student_id: str, full_name: str) -
                     return f.path_display
     return None
 
+
 def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
     year_match = re.search(r"20(\d{2})", str(intake_date))
     yy = year_match.group(1) if year_match else "26"
     prefix = f"VTI{yy}M"
 
-    existing_nums = []
+    existing_nums = list()
     if "student_id" in df.columns:
         for val in df["student_id"].dropna().astype(str):
             m = re.match(rf"^{prefix}(\d+)$", val.strip().upper())
@@ -242,6 +264,7 @@ def generate_next_student_id(df: pd.DataFrame, intake_date: str) -> str:
 
     next_num = (max(existing_nums) + 1) if existing_nums else 100
     return f"{prefix}{next_num}"
+
 
 def send_admissions_email(to_email: str, subject: str, body_text: str) -> tuple[bool, str]:
     if not clean_val(to_email) or "@" not in str(to_email):
@@ -265,6 +288,8 @@ def send_admissions_email(to_email: str, subject: str, body_text: str) -> tuple[
         return True, f"Email sent to {to_email.strip()}"
     except Exception as e:
         return False, f"Email skipped ({e})"
+
+
 def load_master_df() -> pd.DataFrame:
     dbx = get_dbx()
     ensure_folder(dbx, BASE_DIR)
@@ -274,7 +299,7 @@ def load_master_df() -> pd.DataFrame:
     except dropbox.exceptions.ApiError:
         df = pd.DataFrame(columns=COLUMNS)
 
-    normalized_cols = {}
+    normalized_cols = dict()
     for c in df.columns:
         snake = re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_")
         normalized_cols[c] = snake
@@ -311,7 +336,6 @@ def load_master_df() -> pd.DataFrame:
         clean_df = clean_df[non_empty_mask].reset_index(drop=True)
 
     return clean_df[COLUMNS]
-
 def save_master_df(df: pd.DataFrame):
     dbx = get_dbx()
     ensure_folder(dbx, BASE_DIR)
@@ -325,6 +349,7 @@ def save_master_df(df: pd.DataFrame):
     buf.seek(0)
     dbx.files_upload(buf.read(), EXCEL_PATH, mode=dropbox.files.WriteMode.overwrite)
 
+
 def upsert_student_record(
     doc: DocumentData,
     override_fields: dict | None = None,
@@ -332,6 +357,11 @@ def upsert_student_record(
 ):
     df = load_master_df()
     record = doc.model_dump() if hasattr(doc, "model_dump") else dict(doc)
+
+    if not clean_val(record.get("course_applied")):
+        extracted_course = extract_course_from_doc(doc)
+        if extracted_course:
+            record["course_applied"] = extracted_course
 
     if override_fields:
         for k, v in override_fields.items():
@@ -400,10 +430,13 @@ def upsert_student_record(
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
     save_master_df(df)
+
+
 def sanitize_folder_label(label: str, fallback: str = "General") -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]', "-", str(label or "")).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned or fallback
+
 
 def build_course_year_folder(
     intake_date: str,
@@ -427,6 +460,7 @@ def build_course_year_folder(
     student_folder = f"{sid_clean}_{s_clean}" if sid_clean else s_clean
     return f"{BASE_DIR}/{course_folder}/{sub_folder}/{student_folder}"
 
+
 def ensure_nested_folder(dbx: dropbox.Dropbox, full_path: str):
     parts = [p for p in full_path.strip("/").split("/") if p]
     curr = ""
@@ -440,6 +474,7 @@ def ensure_nested_folder(dbx: dropbox.Dropbox, full_path: str):
             except dropbox.exceptions.ApiError:
                 pass
 
+
 def get_mime_type(filename: str) -> str:
     ext = Path(filename).suffix.lower()
     return {
@@ -449,6 +484,7 @@ def get_mime_type(filename: str) -> str:
         ".jpeg": "image/jpeg",
         ".webp": "image/webp",
     }.get(ext, "application/octet-stream")
+
 
 def select_key_student_files(file_entries: list, max_files: int = 5) -> list:
     valid_exts = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
@@ -475,6 +511,7 @@ def select_key_student_files(file_entries: list, max_files: int = 5) -> list:
 
     return sorted(docs, key=score_file, reverse=True)[:max_files]
 
+
 def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     client = get_gemini_client()
     model_name = get_working_gemini_model()
@@ -498,6 +535,7 @@ def extract_legacy_file(file_bytes: bytes, filename: str) -> DocumentData:
     )
     return DocumentData.model_validate_json(response.text)
 
+
 def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> DocumentData:
     for attempt in range(retries):
         try:
@@ -509,6 +547,7 @@ def extract_with_retry(file_bytes: bytes, filename: str, retries: int = 4) -> Do
             else:
                 raise e
     return extract_legacy_file(file_bytes, filename)
+
 
 def get_incomplete_student_keys(df: pd.DataFrame) -> tuple[set, set]:
     incomplete_sids = set()
@@ -538,7 +577,7 @@ def run_silent_bulk_import(
         st.error(f"Could not open {source_root}: {e}")
         return
 
-    folders_to_process = []
+    folders_to_process = list()
     for entry in top_entries:
         if isinstance(entry, dropbox.files.FolderMetadata):
             if "discontinue" in entry.name.lower():
@@ -561,7 +600,7 @@ def run_silent_bulk_import(
     existing_names = {clean_val(n).lower() for n in current_df["full_name"] if clean_val(n)}
     inc_sids, inc_names = get_incomplete_student_keys(current_df)
 
-    eligible_folders = []
+    eligible_folders = list()
     for folder_label, folder_path, status_tag in folders_to_process:
         match = re.match(r"^(VTI\w+)\s+(.+)$", folder_label.strip(), re.IGNORECASE)
         sid = match.group(1).upper() if match else ""
@@ -586,7 +625,7 @@ def run_silent_bulk_import(
     total_target = len(batch_slice)
     progress = st.progress(0)
     status_box = st.empty()
-    errors_log = []
+    errors_log = list()
 
     for idx, (folder_label, folder_path, status_tag, sid, parsed_name) in enumerate(batch_slice, start=1):
         all_files = [
@@ -602,7 +641,7 @@ def run_silent_bulk_import(
         )
 
         extracted_any = False
-        downloaded_files = []
+        downloaded_files = list()
         detected_course = ""
         detected_intake = "2026"
 
@@ -614,18 +653,25 @@ def run_silent_bulk_import(
 
                 if f_meta.path_display in key_paths:
                     doc_data = extract_with_retry(file_bytes, f_meta.name)
-                    if clean_val(doc_data.course_applied):
-                        detected_course = clean_val(doc_data.course_applied)
-                    if clean_val(doc_data.intake_date):
-                        detected_intake = clean_val(doc_data.intake_date)
+                    raw_course = extract_course_from_doc(doc_data)
+                    if raw_course:
+                        detected_course = raw_course
+                    raw_intake = clean_val(getattr(doc_data, "intake_date", ""))
+                    if raw_intake:
+                        detected_intake = raw_intake
+
+                    overrides = {
+                        "student_id": sid,
+                        "full_name": parsed_name,
+                        "intake_date": detected_intake,
+                        "campus_location": default_campus,
+                    }
+                    if detected_course:
+                        overrides["course_applied"] = detected_course
+
                     upsert_student_record(
                         doc_data,
-                        override_fields={
-                            "student_id": sid,
-                            "full_name": parsed_name,
-                            "intake_date": detected_intake,
-                            "campus_location": default_campus,
-                        },
+                        override_fields=overrides,
                         force_status=status_tag,
                     )
                     extracted_any = True
@@ -748,6 +794,7 @@ with st.expander("📥 Silent Bulk Importer (Existing VTI 2026 Student Folders)"
 
 df = load_master_df()
 
+
 def is_within_last_7_days(ts_str: str) -> bool:
     s = clean_val(ts_str)
     if not s:
@@ -759,6 +806,7 @@ def is_within_last_7_days(ts_str: str) -> bool:
         except ValueError:
             continue
     return False
+
 
 is_portal_status = ~df["application_status"].isin(["Enrolled (CoE Issued)", "Discontinued"])
 recent_mask = is_portal_status & (
@@ -784,6 +832,7 @@ m4.metric(
     ),
 )
 m5.metric("Discontinued", int((df["application_status"] == "Discontinued").sum()))
+
 active_courses = df[df["course_applied"].apply(lambda x: bool(clean_val(x)))]["course_applied"].value_counts()
 if not active_courses.empty:
     with st.expander("📊 Students Enrolled per Course", expanded=False):
@@ -822,7 +871,19 @@ if not sel_courses and not sel_intakes and not sel_campuses and not sel_statuses
 else:
     filtered_df = df.copy()
     if sel_courses:
-        filtered_df = filtered_df[filtered_df["course_applied"].isin(sel_courses)]
+        def matches_selected_course(val: str) -> bool:
+            v = clean_val(val).lower()
+            if not v:
+                return False
+            for sc in sel_courses:
+                sc_low = sc.lower()
+                code_part = sc_low.split("-")[0].strip() if "-" in sc_low else ""
+                name_part = sc_low.split("-", 1)[1].strip() if "-" in sc_low else sc_low
+                if v == sc_low or (code_part and code_part in v) or (name_part and name_part in v):
+                    return True
+            return False
+
+        filtered_df = filtered_df[filtered_df["course_applied"].apply(matches_selected_course)]
     if sel_intakes:
         filtered_df = filtered_df[filtered_df["intake_date"].isin(sel_intakes)]
     if sel_campuses:
@@ -873,7 +934,7 @@ else:
     row = df.iloc[selected_idx]
     st.markdown(f"### {row['full_name']} (`{row['student_id'] or 'No ID'}`)")
 
-    with st.form(f"edit_student_form_{selected_idx}"):
+       with st.form(f"edit_student_form_{selected_idx}"):
         c1, c2, c3 = st.columns(3)
         with c1:
             ed_sid = st.text_input("Student ID", value=row["student_id"])
@@ -1060,3 +1121,4 @@ else:
                     )
         except dropbox.exceptions.ApiError as e:
             st.error(f"Could not read files from `{matched_folder}`: {e}")
+
